@@ -60,9 +60,7 @@ pub fn inspect_recovery_roots(
         .root_evidence()
         .map_err(RecoveryRootError::Journal)?
         .ok_or(RecoveryRootError::Unbound)?;
-    let expected_child = evidence
-        .created
-        .ok_or(RecoveryRootError::UncertainCreation)?;
+    let expected_child = evidence.created.ok_or(RecoveryRootError::UncertainCreation)?;
 
     let source = checked(&roots.source).map_err(RecoveryRootError::Root)?;
     let parent = checked(&roots.destination_parent).map_err(RecoveryRootError::Root)?;
