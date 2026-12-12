@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Hold an existing cooperative staging lease for a matching native-bound journal on macOS and Windows without authorizing recovery mutations.
 - Persist platform-tagged native directory identity evidence with root intent and exclusive child completion; no automatic recovery or authorization.
 - Fresh journaled recursive execution with durable root creation intent and ordered entry checkpoints; refuse interrupted roots rather than retrying.
 - Persistent versioned SQLite migration journal with transactional manifest and entry checkpoints, published checksum records and conservative interrupted-job states.

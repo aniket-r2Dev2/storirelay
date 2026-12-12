@@ -4,13 +4,19 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use storirelay_core::directory::DirectoryParent;
+use storirelay_core::journal::Journal;
+use storirelay_core::local_copy::LocalSource;
 use storirelay_core::local_manifest::LocalManifest;
 use storirelay_core::manifest::ManifestLimits;
 use storirelay_core::private_staging::{PrivateStaging, provision};
 use storirelay_core::provider::{OpaqueId, ProviderInstanceId};
-use storirelay_core::staging_recovery::{RecoveryError, SessionState, inventory};
+use storirelay_core::provider_io::DestinationName;
+use storirelay_core::recursive_copy::{TreeTarget, execute_tree_journaled};
+use storirelay_core::staging_recovery::{
+    BoundLeaseError, RecoveryError, SessionState, acquire_bound_staging_lease, inventory,
+};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 const LEASE: &str = ".storirelay-lease-v1";
@@ -107,8 +113,8 @@ impl Fixture {
         }
     }
 
-    fn session(&self) -> PrivateStaging {
-        let manifest = LocalManifest::snapshot(
+    fn manifest(&self) -> LocalManifest {
+        LocalManifest::snapshot(
             &self.source,
             ProviderInstanceId(OpaqueId::new("source").unwrap()),
             NonZeroUsize::new(10).unwrap(),
@@ -119,7 +125,11 @@ impl Fixture {
                 bytes: 1000,
             },
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn session(&self) -> PrivateStaging {
+        let manifest = self.manifest();
         provision(
             &parent(&self.parent),
             &self.parent,
@@ -128,6 +138,45 @@ impl Fixture {
             &self.target,
         )
         .unwrap()
+    }
+
+    fn journal(&self, session: &PrivateStaging, conflict: bool) -> Journal {
+        let manifest = self.manifest();
+        let folder = DestinationName::new("copy").unwrap();
+        let mut journal = Journal::create(
+            &self.root.join("job.sqlite"),
+            manifest.manifest(),
+            &folder,
+        )
+        .unwrap();
+        let source = LocalSource::from_directory(open_directory(&self.source)).unwrap();
+        let destination = parent(&self.target);
+        let staging = session.try_clone_handle().unwrap();
+        let target = TreeTarget {
+            parent: &destination,
+            parent_path: &self.target,
+            instance: ProviderInstanceId(OpaqueId::new("destination").unwrap()),
+            staging: &staging,
+            staging_path: session.path(),
+        };
+        if conflict {
+            mkdir_private(&self.target.join("copy"));
+        }
+        let result = execute_tree_journaled(
+            &source,
+            &target,
+            &folder,
+            &manifest,
+            &AtomicBool::new(false),
+            &mut journal,
+        );
+        if conflict {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().stopped, None);
+        }
+        drop(journal);
+        Journal::open(&self.root.join("job.sqlite")).unwrap()
     }
 
     fn scan(
@@ -312,4 +361,103 @@ fn junction_session_is_never_traversed() {
     );
     assert!(fixture.source.join(LEASE).is_file());
     fs::remove_dir(link).unwrap();
+}
+
+#[test]
+fn journal_bound_lease_excludes_cooperative_inspectors_until_drop() {
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let before = journal.checkpoints().unwrap();
+    let roots = journal.root_evidence().unwrap();
+    let directory = parent(&path);
+    remnant(&path, REMNANT, b"partial");
+    assert!(matches!(
+        acquire_bound_staging_lease(&journal, &directory, &path),
+        Err(BoundLeaseError::Busy)
+    ));
+    drop(session);
+    let guard = acquire_bound_staging_lease(&journal, &directory, &path).unwrap();
+    assert!(matches!(
+        acquire_bound_staging_lease(&journal, &directory, &path),
+        Err(BoundLeaseError::Busy)
+    ));
+    assert_eq!(
+        fixture.scan(20).unwrap().sessions[0].state,
+        SessionState::Busy
+    );
+    drop(guard);
+    assert_eq!(
+        fixture.scan(20).unwrap().sessions[0].state,
+        SessionState::Candidate
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.root_evidence().unwrap(), roots);
+    assert_eq!(fs::read(path.join(REMNANT)).unwrap(), b"partial");
+    assert_eq!(fs::metadata(path.join(LEASE)).unwrap().len(), 0);
+}
+
+#[test]
+fn journal_bound_lease_refuses_unrelated_and_missing_markers() {
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let other = fixture.session();
+    assert!(matches!(
+        acquire_bound_staging_lease(&journal, &parent(other.path()), other.path()),
+        Err(BoundLeaseError::IdentityMismatch)
+    ));
+    assert!(matches!(
+        acquire_bound_staging_lease(&journal, &parent(&path), other.path()),
+        Err(BoundLeaseError::Root(_))
+    ));
+    drop(session);
+    fs::remove_file(path.join(LEASE)).unwrap();
+    assert!(matches!(
+        acquire_bound_staging_lease(&journal, &parent(&path), &path),
+        Err(BoundLeaseError::InvalidSession)
+    ));
+    assert!(!path.join(LEASE).exists());
+    remnant(&path, LEASE, b"invalid");
+    assert!(matches!(
+        acquire_bound_staging_lease(&journal, &parent(&path), &path),
+        Err(BoundLeaseError::InvalidSession)
+    ));
+    assert_eq!(fs::read(path.join(LEASE)).unwrap(), b"invalid");
+}
+
+#[test]
+fn journal_bound_lease_never_certifies_uncertain_or_unbound_roots() {
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, true);
+    drop(session);
+    assert!(matches!(
+        acquire_bound_staging_lease(&journal, &parent(&path), &path),
+        Err(BoundLeaseError::UncertainCreation)
+    ));
+    let manifest = fixture.manifest();
+    let mut unbound = Journal::create(
+        &fixture.root.join("unbound.sqlite"),
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        acquire_bound_staging_lease(&unbound, &parent(&path), &path),
+        Err(BoundLeaseError::Unbound)
+    ));
+    unbound.begin_root().unwrap();
+    unbound.record_root().unwrap();
+    assert!(matches!(
+        acquire_bound_staging_lease(&unbound, &parent(&path), &path),
+        Err(BoundLeaseError::Unbound)
+    ));
+    assert_eq!(
+        fixture.scan(20).unwrap().sessions[0].state,
+        SessionState::Candidate
+    );
 }
