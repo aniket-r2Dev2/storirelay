@@ -61,7 +61,7 @@ pub fn directory_evidence(handle: &File) -> Result<[u8; 17], RootError> {
 }
 
 #[cfg(unix)]
-fn open_directory(path: &Path) -> Result<File, RootError> {
+pub(crate) fn open_directory(path: &Path) -> Result<File, RootError> {
     let fd = rustix::fs::open(
         path,
         rustix::fs::OFlags::RDONLY
@@ -75,7 +75,7 @@ fn open_directory(path: &Path) -> Result<File, RootError> {
 }
 
 #[cfg(windows)]
-fn open_directory(path: &Path) -> Result<File, RootError> {
+pub(crate) fn open_directory(path: &Path) -> Result<File, RootError> {
     use std::os::windows::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .access_mode(0x80)
