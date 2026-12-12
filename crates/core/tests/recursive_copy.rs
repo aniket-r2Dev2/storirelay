@@ -15,6 +15,9 @@ use storirelay_core::recursive_copy::{
     Completion, TreeFailure, TreeReport, TreeStartError, TreeTarget, execute_tree,
     execute_tree_journaled,
 };
+use storirelay_core::recovery_roots::{
+    AuthorizedRoot, RecoveryRootError, RecoveryRoots, inspect_recovery_roots,
+};
 use storirelay_core::root_identity::{RootError, directory_evidence};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -647,4 +650,211 @@ fn native_evidence_distinguishes_replacement_directory() {
     let file = fixture.root.join("ordinary-file");
     fs::write(&file, b"not a directory").unwrap();
     assert!(directory_evidence(&File::open(file).unwrap()).is_err());
+}
+
+fn inspect_fixture(
+    journal: &Journal,
+    folder: &str,
+    source_path: &Path,
+    parent_path: &Path,
+    #[cfg(any(target_os = "macos", windows))] staging_path: &Path,
+) -> Result<(), RecoveryRootError> {
+    let source = open_directory(source_path);
+    let parent = open_directory(parent_path);
+    #[cfg(any(target_os = "macos", windows))]
+    let staging = open_directory(staging_path);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: source_path,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &parent,
+            path: parent_path,
+        },
+        #[cfg(target_os = "linux")]
+        staging: None,
+        #[cfg(any(target_os = "macos", windows))]
+        staging: Some(AuthorizedRoot {
+            handle: &staging,
+            path: staging_path,
+        }),
+    };
+    inspect_recovery_roots(journal, &DestinationName::new(folder).unwrap(), &roots)
+}
+
+fn inspect_original(fixture: &Fixture, journal: &Journal) -> Result<(), RecoveryRootError> {
+    inspect_fixture(
+        journal,
+        "copy",
+        &fixture.source,
+        &fixture.target,
+        #[cfg(any(target_os = "macos", windows))]
+        &fixture.staging,
+    )
+}
+
+fn completed_journal(fixture: &Fixture) -> Journal {
+    fs::write(fixture.source.join("file"), b"abc").unwrap();
+    let manifest = fixture.manifest();
+    let path = fixture.root.join("recovery.sqlite");
+    let mut journal = Journal::create(
+        &path,
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .unwrap()
+            .stopped,
+        None
+    );
+    drop(journal);
+    Journal::open(&path).unwrap()
+}
+
+#[test]
+fn recovery_observes_matching_reopened_roots_without_mutation() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let before = journal.checkpoints().unwrap();
+    let evidence = journal.root_evidence().unwrap();
+    assert_eq!(inspect_original(&fixture, &journal), Ok(()));
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.root_evidence().unwrap(), evidence);
+    assert_eq!(fs::read(fixture.target.join("copy/file")).unwrap(), b"abc");
+    assert_eq!(
+        inspect_fixture(
+            &journal,
+            "other",
+            &fixture.source,
+            &fixture.target,
+            #[cfg(any(target_os = "macos", windows))]
+            &fixture.staging,
+        ),
+        Err(RecoveryRootError::InvalidFolder)
+    );
+}
+
+#[test]
+fn recovery_rejects_other_authorized_source_and_parent() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let other = fixture.root.join("other");
+    mkdir(&other).unwrap();
+    for (source, parent) in [
+        (other.as_path(), fixture.target.as_path()),
+        (fixture.source.as_path(), other.as_path()),
+    ] {
+        assert_eq!(
+            inspect_fixture(
+                &journal,
+                "copy",
+                source,
+                parent,
+                #[cfg(any(target_os = "macos", windows))]
+                &fixture.staging,
+            ),
+            Err(RecoveryRootError::IdentityMismatch)
+        );
+    }
+    assert!(fs::read_dir(other).unwrap().next().is_none());
+}
+
+#[test]
+fn recovery_rejects_missing_and_replaced_destination_child() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let copy = fixture.target.join("copy");
+    let moved = fixture.target.join("moved");
+    fs::rename(&copy, &moved).unwrap();
+    assert!(matches!(
+        inspect_original(&fixture, &journal),
+        Err(RecoveryRootError::Root(_))
+    ));
+    mkdir(&copy).unwrap();
+    assert_eq!(
+        inspect_original(&fixture, &journal),
+        Err(RecoveryRootError::IdentityMismatch)
+    );
+    assert_eq!(fs::read(moved.join("file")).unwrap(), b"abc");
+    assert!(fs::read_dir(copy).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_rejects_symlink_even_to_original_child() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let copy = fixture.target.join("copy");
+    let moved = fixture.target.join("moved");
+    fs::rename(&copy, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &copy).unwrap();
+    assert!(matches!(
+        inspect_original(&fixture, &journal),
+        Err(RecoveryRootError::Root(_))
+    ));
+    assert_eq!(fs::read(moved.join("file")).unwrap(), b"abc");
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn recovery_rejects_other_staging_directory() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let other = fixture.root.join("other");
+    mkdir(&other).unwrap();
+    assert_eq!(
+        inspect_fixture(
+            &journal,
+            "copy",
+            &fixture.source,
+            &fixture.target,
+            &other,
+        ),
+        Err(RecoveryRootError::IdentityMismatch)
+    );
+}
+
+#[test]
+fn recovery_rejects_pending_unbound_and_uncertain_creation() {
+    let fixture = Fixture::new();
+    let manifest = fixture.manifest();
+    let path = fixture.root.join("recovery.sqlite");
+    let mut journal = Journal::create(
+        &path,
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_original(&fixture, &journal),
+        Err(RecoveryRootError::Unbound)
+    );
+    mkdir(&fixture.target.join("copy")).unwrap();
+    assert!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .is_err()
+    );
+    assert_eq!(
+        inspect_original(&fixture, &journal),
+        Err(RecoveryRootError::UncertainCreation)
+    );
+    assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Started);
+
+    let mut unbound = Journal::create(
+        &fixture.root.join("unbound.sqlite"),
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    unbound.begin_root().unwrap();
+    unbound.record_root().unwrap();
+    assert_eq!(
+        inspect_original(&fixture, &unbound),
+        Err(RecoveryRootError::Unbound)
+    );
 }
