@@ -33,6 +33,8 @@ pub mod provider_io;
 pub mod published;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod recursive_copy;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod recovery_roots;
 pub mod relative_path;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod root_identity;
