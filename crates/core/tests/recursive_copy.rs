@@ -807,13 +807,7 @@ fn recovery_rejects_other_staging_directory() {
     let other = fixture.root.join("other");
     mkdir(&other).unwrap();
     assert_eq!(
-        inspect_fixture(
-            &journal,
-            "copy",
-            &fixture.source,
-            &fixture.target,
-            &other,
-        ),
+        inspect_fixture(&journal, "copy", &fixture.source, &fixture.target, &other,),
         Err(RecoveryRootError::IdentityMismatch)
     );
 }
