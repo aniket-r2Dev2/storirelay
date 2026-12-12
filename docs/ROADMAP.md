@@ -37,7 +37,8 @@ Versions are sequencing, not dates. Every milestone needs tests and review; unch
 - [x] Versioned per-job SQLite journal with atomic manifest registration, sequential transactional entry intent and completion, published checksum receipts and interrupted-process rollback tests.
 - [x] Fresh recursive execution with transactional top-level creation and per-entry intent/completion checkpoints, refusal of previously started roots and manifest mismatch checks.
 - [x] Persist native source, destination-parent, private staging-directory and exclusively created child identity evidence atomically with root checkpoints; reject malformed and mismatched bindings.
-- [ ] Reauthorize roots across restart, assess native ID reuse and volume identity, bind individual stages and session ownership, receipt-to-stage reconciliation, crash cleanup and Windows namespace durability review.
+- [x] Read-only journal root comparison with freshly authorized handles, explicitly reviewed relative path/kind/length mapping across fresh discovery namespaces, and recorded child identity; refuse pending/unbound records, preserve uncertain Started state, and reject mismatched or replaced child roots.
+- [ ] Native sandbox reauthorization UX across restart, assess native ID reuse and volume identity, bind individual stages and session ownership, receipt-to-stage reconciliation, crash cleanup and Windows namespace durability review.
 
 ## 0.3 Google Drive to iCloud MVP
 - [ ] BYO OAuth desktop client, PKCE, Keychain, revocation and scoped access.
