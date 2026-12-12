@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Read-only journal root comparison against newly authorized handles and reviewed mappings; interrupted root intent remains uncertain and no recovery mutation is authorized.
 - Persist platform-tagged native directory identity evidence with root intent and exclusive child completion; no automatic recovery or authorization.
 - Fresh journaled recursive execution with durable root creation intent and ordered entry checkpoints; refuse interrupted roots rather than retrying.
 - Persistent versioned SQLite migration journal with transactional manifest and entry checkpoints, published checksum records and conservative interrupted-job states.

@@ -2,7 +2,7 @@
 //! Caller must authorize roots and exclude hostile namespace mutations.
 
 use crate::directory::{DirectoryError, DirectoryParent};
-use crate::journal::{Journal, JournalError, NativeRoots};
+use crate::journal::{Journal, JournalError, NativeRoots, RootCheckpoint};
 use crate::local_copy::{
     CopyBatch, CopyFailure, CopyItem, LocalDestination, LocalSource, PlanError, execute_batch,
 };
@@ -164,6 +164,78 @@ fn check_roots(
         #[cfg(any(target_os = "macos", windows))]
         staging: Some(directory_evidence(target.staging).map_err(TreeFailure::Root)?),
     })
+}
+
+/// Advisory observation of previously recorded root identity evidence.
+/// Neither variant establishes file content, session ownership or permission
+/// to resume, delete, retry or alter a checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootComparison {
+    StartedUncertain,
+    CreatedIdentityMatch,
+}
+
+/// Compare a reopened journal against freshly authorized handles and an
+/// explicitly reviewed local manifest. The caller must hold exclusive job
+/// ownership and exclude concurrent namespace/permission changes. Native IDs
+/// can be reused; matching IDs are not durable authorization. No filesystem
+/// mutation or checkpoint update is performed. A Started root is unresolved
+/// even when all parent identities match; never open or adopt its child.
+/// Created requires a separately authorized child handle, witnessed by the
+/// reviewed folder name under the authorized destination parent.
+pub fn compare_journal_roots(
+    source: &LocalSource,
+    target: &TreeTarget<'_>,
+    folder: &DestinationName,
+    local: &LocalManifest,
+    journal: &Journal,
+    created: Option<&DirectoryParent>,
+) -> Result<RootComparison, TreeFailure> {
+    if !journal
+        .matches_manifest(local.manifest(), folder)
+        .map_err(TreeFailure::Journal)?
+    {
+        return Err(TreeFailure::InvalidManifest);
+    }
+    let state = journal.root_checkpoint().map_err(TreeFailure::Journal)?;
+    let evidence = journal
+        .root_evidence()
+        .map_err(TreeFailure::Journal)?
+        .ok_or(TreeFailure::Journal(JournalError::InvalidTransition))?;
+    if check_roots(source, target, local)? != evidence.roots {
+        return Err(TreeFailure::Root(RootError::Mismatch));
+    }
+    match (state, evidence.created, created) {
+        (RootCheckpoint::Started, None, None) => Ok(RootComparison::StartedUncertain),
+        (RootCheckpoint::Created, Some(expected), Some(child)) => {
+            // A final-component link/reparse is not the recorded child name.
+            // This metadata/capture pair assumes a trusted quiescent namespace.
+            let path = target.parent_path.join(folder.as_str());
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|_| TreeFailure::Root(RootError::Unavailable))?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(TreeFailure::Root(RootError::Mismatch));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if metadata.file_attributes() & 0x400 != 0 {
+                    return Err(TreeFailure::Root(RootError::Mismatch));
+                }
+            }
+            let witness = RootWitness::capture(&path).map_err(TreeFailure::Root)?;
+            let handle = child.try_clone_handle().map_err(TreeFailure::Directory)?;
+            witness.check_handle(&handle).map_err(TreeFailure::Root)?;
+            if directory_evidence(&handle).map_err(TreeFailure::Root)? != expected
+                || check_roots(source, target, local)? != evidence.roots
+            {
+                return Err(TreeFailure::Root(RootError::Mismatch));
+            }
+            witness.verify().map_err(TreeFailure::Root)?;
+            Ok(RootComparison::CreatedIdentityMatch)
+        }
+        _ => Err(TreeFailure::Journal(JournalError::InvalidTransition)),
+    }
 }
 
 /// Copy a reviewed local manifest into a fresh child folder. Never merge into

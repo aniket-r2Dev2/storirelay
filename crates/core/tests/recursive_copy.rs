@@ -12,8 +12,8 @@ use storirelay_core::manifest::ManifestLimits;
 use storirelay_core::provider::{OpaqueId, ProviderInstanceId};
 use storirelay_core::provider_io::{CommitEvidence, DestinationName};
 use storirelay_core::recursive_copy::{
-    Completion, TreeFailure, TreeReport, TreeStartError, TreeTarget, execute_tree,
-    execute_tree_journaled,
+    Completion, RootComparison, TreeFailure, TreeReport, TreeStartError, TreeTarget,
+    compare_journal_roots, execute_tree, execute_tree_journaled,
 };
 use storirelay_core::root_identity::{RootError, directory_evidence};
 
@@ -95,6 +95,36 @@ impl Fixture {
             },
         )
         .unwrap()
+    }
+
+    fn compare(
+        &self,
+        manifest: &LocalManifest,
+        journal: &Journal,
+        folder: &str,
+        created: Option<&DirectoryParent>,
+    ) -> Result<RootComparison, TreeFailure> {
+        let source = LocalSource::from_directory(open_directory(&self.source)).unwrap();
+        let parent = DirectoryParent::from_directory(open_directory(&self.target)).unwrap();
+        #[cfg(any(target_os = "macos", windows))]
+        let staging = open_directory(&self.staging);
+        let target = TreeTarget {
+            parent: &parent,
+            parent_path: &self.target,
+            instance: namespace("destination"),
+            #[cfg(any(target_os = "macos", windows))]
+            staging: &staging,
+            #[cfg(any(target_os = "macos", windows))]
+            staging_path: &self.staging,
+        };
+        compare_journal_roots(
+            &source,
+            &target,
+            &DestinationName::new(folder).unwrap(),
+            manifest,
+            journal,
+            created,
+        )
     }
 
     fn execute(
@@ -647,4 +677,121 @@ fn native_evidence_distinguishes_replacement_directory() {
     let file = fixture.root.join("ordinary-file");
     fs::write(&file, b"not a directory").unwrap();
     assert!(directory_evidence(&File::open(file).unwrap()).is_err());
+}
+
+#[test]
+fn reopened_root_comparison_is_advisory_and_read_only() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("file"), b"abc").unwrap();
+    let manifest = fixture.manifest();
+    let path = fixture.root.join("inspect.sqlite");
+    let folder = DestinationName::new("copy").unwrap();
+    let mut journal = Journal::create(&path, manifest.manifest(), &folder).unwrap();
+    assert_eq!(
+        fixture.compare(&manifest, &journal, "copy", None),
+        Err(TreeFailure::Journal(JournalError::InvalidTransition))
+    );
+    fixture
+        .execute_with_journal(&manifest, false, Some(&mut journal))
+        .unwrap();
+    drop(journal);
+    drop(manifest);
+    let journal = Journal::open(&path).unwrap();
+    let reviewed = fixture.manifest();
+    let before = journal.checkpoints().unwrap();
+    let roots = journal.root_evidence().unwrap();
+    let child =
+        DirectoryParent::from_directory(open_directory(&fixture.target.join("copy"))).unwrap();
+    assert_eq!(
+        fixture.compare(&reviewed, &journal, "copy", Some(&child)),
+        Ok(RootComparison::CreatedIdentityMatch)
+    );
+    assert_eq!(
+        fixture.compare(&reviewed, &journal, "other", Some(&child)),
+        Err(TreeFailure::InvalidManifest)
+    );
+    assert_eq!(
+        fixture.compare(&reviewed, &journal, "copy", None),
+        Err(TreeFailure::Journal(JournalError::InvalidTransition))
+    );
+    let other_path = fixture.target.join("other");
+    mkdir(&other_path).unwrap();
+    let other = DirectoryParent::from_directory(open_directory(&other_path)).unwrap();
+    assert_eq!(
+        fixture.compare(&reviewed, &journal, "copy", Some(&other)),
+        Err(TreeFailure::Root(RootError::Mismatch))
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.root_evidence().unwrap(), roots);
+    assert_eq!(fs::read(fixture.target.join("copy/file")).unwrap(), b"abc");
+}
+
+#[test]
+fn comparison_never_adopts_a_started_or_unbound_root() {
+    let fixture = Fixture::new();
+    let manifest = fixture.manifest();
+    let folder = DestinationName::new("copy").unwrap();
+    let mut journal = Journal::create(
+        &fixture.root.join("inspect.sqlite"),
+        manifest.manifest(),
+        &folder,
+    )
+    .unwrap();
+    let copy = fixture.target.join("copy");
+    mkdir(&copy).unwrap();
+    fs::write(copy.join("keep"), b"existing").unwrap();
+    assert!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .is_err()
+    );
+    assert_eq!(
+        fixture.compare(&manifest, &journal, "copy", None),
+        Ok(RootComparison::StartedUncertain)
+    );
+    let child = DirectoryParent::from_directory(open_directory(&copy)).unwrap();
+    assert_eq!(
+        fixture.compare(&manifest, &journal, "copy", Some(&child)),
+        Err(TreeFailure::Journal(JournalError::InvalidTransition))
+    );
+    assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Started);
+    assert_eq!(fs::read(copy.join("keep")).unwrap(), b"existing");
+    let mut unbound = Journal::create(
+        &fixture.root.join("unbound.sqlite"),
+        manifest.manifest(),
+        &folder,
+    )
+    .unwrap();
+    unbound.begin_root().unwrap();
+    unbound.record_root().unwrap();
+    assert_eq!(
+        fixture.compare(&manifest, &unbound, "copy", Some(&child)),
+        Err(TreeFailure::Journal(JournalError::InvalidTransition))
+    );
+}
+
+#[test]
+fn comparison_rejects_replaced_created_root() {
+    let fixture = Fixture::new();
+    let manifest = fixture.manifest();
+    let folder = DestinationName::new("copy").unwrap();
+    let mut journal = Journal::create(
+        &fixture.root.join("inspect.sqlite"),
+        manifest.manifest(),
+        &folder,
+    )
+    .unwrap();
+    fixture
+        .execute_with_journal(&manifest, false, Some(&mut journal))
+        .unwrap();
+    let copy = fixture.target.join("copy");
+    fs::rename(&copy, fixture.target.join("original")).unwrap();
+    mkdir(&copy).unwrap();
+    let replacement = DirectoryParent::from_directory(open_directory(&copy)).unwrap();
+    assert_eq!(
+        fixture.compare(&manifest, &journal, "copy", Some(&replacement)),
+        Err(TreeFailure::Root(RootError::Mismatch))
+    );
+    assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Created);
+    assert!(fixture.target.join("original").is_dir());
 }
