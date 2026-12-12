@@ -5,7 +5,7 @@
 use crate::journal::{Journal, JournalError, NativeRoots};
 use crate::provider_io::DestinationName;
 use crate::root_identity::{
-    RootError, RootWitness, directory_evidence, open_directory, validate_disjoint,
+    RootError, RootWitness, directory_evidence, open_child_directory, validate_disjoint,
 };
 use std::fs::File;
 use std::path::Path;
@@ -42,8 +42,8 @@ fn checked(root: &AuthorizedRoot<'_>) -> Result<RootWitness, RootError> {
 /// A successful observation is not proof of identity continuity, durability,
 /// file contents, or lease ownership. Does not modify files or checkpoints.
 /// Pending, unbound and uncertain root creation cannot be certified.
-/// The child lookup uses the checked canonical parent path, not a confined
-/// handle-relative open; hostile namespace changes are outside this contract.
+/// Child lookup is handle-relative and rejects final-component links and
+/// cross-volume children; hostile namespace changes remain outside this contract.
 pub fn inspect_recovery_roots(
     journal: &Journal,
     folder: &DestinationName,
@@ -60,7 +60,9 @@ pub fn inspect_recovery_roots(
         .root_evidence()
         .map_err(RecoveryRootError::Journal)?
         .ok_or(RecoveryRootError::Unbound)?;
-    let expected_child = evidence.created.ok_or(RecoveryRootError::UncertainCreation)?;
+    let expected_child = evidence
+        .created
+        .ok_or(RecoveryRootError::UncertainCreation)?;
 
     let source = checked(&roots.source).map_err(RecoveryRootError::Root)?;
     let parent = checked(&roots.destination_parent).map_err(RecoveryRootError::Root)?;
@@ -92,14 +94,15 @@ pub fn inspect_recovery_roots(
     }
 
     // The last component is opened without following a link or reparse point.
-    let child_path = parent.path().join(folder.as_str());
-    let child = open_directory(&child_path).map_err(RecoveryRootError::Root)?;
+    let child = open_child_directory(roots.destination_parent.handle, folder)
+        .map_err(RecoveryRootError::Root)?;
     if directory_evidence(&child).map_err(RecoveryRootError::Root)? != expected_child {
         return Err(RecoveryRootError::IdentityMismatch);
     }
     // Recheck the parent chain and exact child name after the observation.
     validate_disjoint(&witnesses).map_err(RecoveryRootError::Root)?;
-    let reopened = open_directory(&child_path).map_err(RecoveryRootError::Root)?;
+    let reopened = open_child_directory(roots.destination_parent.handle, folder)
+        .map_err(RecoveryRootError::Root)?;
     if directory_evidence(&reopened).map_err(RecoveryRootError::Root)? != expected_child {
         return Err(RecoveryRootError::IdentityMismatch);
     }
