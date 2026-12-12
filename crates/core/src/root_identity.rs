@@ -61,7 +61,7 @@ pub fn directory_evidence(handle: &File) -> Result<[u8; 17], RootError> {
 }
 
 #[cfg(unix)]
-fn open_directory(path: &Path) -> Result<File, RootError> {
+pub(crate) fn open_directory(path: &Path) -> Result<File, RootError> {
     let fd = rustix::fs::open(
         path,
         rustix::fs::OFlags::RDONLY
@@ -75,7 +75,7 @@ fn open_directory(path: &Path) -> Result<File, RootError> {
 }
 
 #[cfg(windows)]
-fn open_directory(path: &Path) -> Result<File, RootError> {
+pub(crate) fn open_directory(path: &Path) -> Result<File, RootError> {
     use std::os::windows::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .access_mode(0x80)
@@ -83,6 +83,38 @@ fn open_directory(path: &Path) -> Result<File, RootError> {
         .custom_flags(0x02000000 | 0x00200000)
         .open(path)
         .map_err(|_| RootError::Unavailable)
+}
+
+/// Read-only lookup of a single existing child relative to a checked parent.
+pub(crate) fn open_child_directory(
+    parent: &File,
+    name: &crate::provider_io::DestinationName,
+) -> Result<File, RootError> {
+    if crate::name_policy::collision_key(name.as_str()).is_err() {
+        return Err(RootError::Unsupported);
+    }
+    let parent_id = identity(parent)?;
+    #[cfg(unix)]
+    let child = File::from(
+        rustix::fs::openat(
+            parent,
+            name.as_str(),
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| RootError::Unavailable)?,
+    );
+    #[cfg(windows)]
+    let child = storirelay_windows_fs::open_child_directory(parent, name.as_str())
+        .map_err(|_| RootError::Unavailable)?;
+    let child_id = identity(&child)?;
+    if child_id.0 != parent_id.0 || child_id == parent_id {
+        return Err(RootError::Mismatch);
+    }
+    Ok(child)
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, RootError> {
