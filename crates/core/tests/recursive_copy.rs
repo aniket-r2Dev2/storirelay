@@ -11,12 +11,12 @@ use storirelay_core::local_manifest::LocalManifest;
 use storirelay_core::manifest::ManifestLimits;
 use storirelay_core::provider::{OpaqueId, ProviderInstanceId};
 use storirelay_core::provider_io::{CommitEvidence, DestinationName};
+use storirelay_core::recovery_roots::{
+    AuthorizedRoot, RecoveryRootError, RecoveryRoots, inspect_recovery_roots,
+};
 use storirelay_core::recursive_copy::{
     Completion, TreeFailure, TreeReport, TreeStartError, TreeTarget, execute_tree,
     execute_tree_journaled,
-};
-use storirelay_core::recovery_roots::{
-    AuthorizedRoot, RecoveryRootError, RecoveryRoots, inspect_recovery_roots,
 };
 use storirelay_core::root_identity::{RootError, directory_evidence};
 
