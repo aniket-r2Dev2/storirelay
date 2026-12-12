@@ -852,3 +852,53 @@ fn recovery_rejects_pending_unbound_and_uncertain_creation() {
         Err(RecoveryRootError::Unbound)
     );
 }
+
+#[test]
+fn recovery_rejects_non_directory_at_recorded_child_name() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let copy = fixture.target.join("copy");
+    let moved = fixture.target.join("moved");
+    fs::rename(&copy, &moved).unwrap();
+    fs::write(&copy, b"keep").unwrap();
+    assert!(matches!(
+        inspect_original(&fixture, &journal),
+        Err(RecoveryRootError::Root(_))
+    ));
+    assert_eq!(fs::read(&copy).unwrap(), b"keep");
+    assert_eq!(fs::read(moved.join("file")).unwrap(), b"abc");
+}
+
+#[test]
+fn recovery_rejects_path_witness_for_different_parent_handle() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let source = open_directory(&fixture.source);
+    let other = fixture.root.join("other");
+    mkdir(&other).unwrap();
+    let parent = open_directory(&other);
+    #[cfg(any(target_os = "macos", windows))]
+    let staging = open_directory(&fixture.staging);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &parent,
+            path: &fixture.target,
+        },
+        #[cfg(target_os = "linux")]
+        staging: None,
+        #[cfg(any(target_os = "macos", windows))]
+        staging: Some(AuthorizedRoot {
+            handle: &staging,
+            path: &fixture.staging,
+        }),
+    };
+    assert_eq!(
+        inspect_recovery_roots(&journal, &DestinationName::new("copy").unwrap(), &roots),
+        Err(RecoveryRootError::Root(RootError::Mismatch))
+    );
+    assert!(fs::read_dir(other).unwrap().next().is_none());
+}
