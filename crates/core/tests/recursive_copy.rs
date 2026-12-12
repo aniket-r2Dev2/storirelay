@@ -702,7 +702,11 @@ fn reopened_root_comparison_is_advisory_and_read_only() {
     drop(manifest);
     let journal = Journal::open(&path).unwrap();
     let reviewed = fixture.manifest_in("fresh-snapshot");
-    assert!(!journal.matches_manifest(reviewed.manifest(), &folder).unwrap());
+    assert!(
+        !journal
+            .matches_manifest(reviewed.manifest(), &folder)
+            .unwrap()
+    );
     let before = journal.checkpoints().unwrap();
     let roots = journal.root_evidence().unwrap();
     let child =
@@ -832,6 +836,11 @@ fn comparison_rejects_link_to_original_created_root() {
         fixture.compare(&manifest, &journal, "copy", Some(&child)),
         Err(TreeFailure::Root(RootError::Mismatch))
     );
-    assert!(fs::symlink_metadata(&copy).unwrap().file_type().is_symlink());
+    assert!(
+        fs::symlink_metadata(&copy)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Created);
 }
