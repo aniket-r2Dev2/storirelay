@@ -37,6 +37,29 @@ fn identity(file: &File) -> Result<Identity, RootError> {
     Ok(Identity(u64::from(volume), index))
 }
 
+/// Platform-tagged native directory identity for advisory journal comparison.
+/// The identifier can be reused after deletion or across volume changes.
+/// It does not authorize access, prove durability, or identify file content.
+pub fn directory_evidence(handle: &File) -> Result<[u8; 17], RootError> {
+    let Identity(volume, index) = identity(handle)?;
+    let mut bytes = [0; 17];
+    #[cfg(target_os = "linux")]
+    {
+        bytes[0] = 1;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        bytes[0] = 2;
+    }
+    #[cfg(windows)]
+    {
+        bytes[0] = 3;
+    }
+    bytes[1..9].copy_from_slice(&volume.to_le_bytes());
+    bytes[9..].copy_from_slice(&index.to_le_bytes());
+    Ok(bytes)
+}
+
 #[cfg(unix)]
 fn open_directory(path: &Path) -> Result<File, RootError> {
     let fd = rustix::fs::open(

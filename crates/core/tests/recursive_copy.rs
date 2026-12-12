@@ -15,7 +15,7 @@ use storirelay_core::recursive_copy::{
     Completion, TreeFailure, TreeReport, TreeStartError, TreeTarget, execute_tree,
     execute_tree_journaled,
 };
-use storirelay_core::root_identity::RootError;
+use storirelay_core::root_identity::{RootError, directory_evidence};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -504,6 +504,26 @@ fn journaled_tree_records_root_and_verified_entries() {
     drop(journal);
     let mut journal = Journal::open(&path).unwrap();
     assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Created);
+    let evidence = journal.root_evidence().unwrap().unwrap();
+    assert_eq!(
+        evidence.roots.source,
+        directory_evidence(&open_directory(&fixture.source)).unwrap()
+    );
+    assert_eq!(
+        evidence.roots.destination_parent,
+        directory_evidence(&open_directory(&fixture.target)).unwrap()
+    );
+    assert_eq!(
+        evidence.created,
+        Some(directory_evidence(&open_directory(&fixture.target.join("copy"))).unwrap())
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(evidence.roots.staging, None);
+    #[cfg(any(target_os = "macos", windows))]
+    assert_eq!(
+        evidence.roots.staging,
+        Some(directory_evidence(&open_directory(&fixture.staging)).unwrap())
+    );
     let rows = journal.checkpoints().unwrap();
     assert_eq!(rows[0].state, CheckpointState::DirectoryRecorded);
     assert_eq!(rows[1].state, CheckpointState::LocalVerified);
@@ -544,6 +564,13 @@ fn journaled_root_conflict_preserves_uncertain_intent_without_overwrite() {
     drop(journal);
     let mut journal = Journal::open(&path).unwrap();
     assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Started);
+    let evidence = journal.root_evidence().unwrap().unwrap();
+    assert_eq!(evidence.created, None);
+    assert_eq!(
+        evidence.roots.destination_parent,
+        directory_evidence(&open_directory(&fixture.target)).unwrap()
+    );
+    assert_eq!(journal.record_root(), Err(JournalError::InvalidTransition));
     assert_eq!(
         fixture.execute_with_journal(&manifest, false, Some(&mut journal)),
         Err(TreeStartError::Target(TreeFailure::Journal(
@@ -580,6 +607,7 @@ fn journaled_preflight_failures_leave_root_pending() {
         })
     ));
     assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Pending);
+    assert_eq!(journal.root_evidence().unwrap(), None);
     assert_eq!(
         journal.checkpoints().unwrap()[0].state,
         CheckpointState::Pending
@@ -603,4 +631,20 @@ fn journaled_tree_rejects_different_folder_mapping() {
     );
     assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Pending);
     assert!(!fixture.target.join("copy").exists());
+}
+
+#[test]
+fn native_evidence_distinguishes_replacement_directory() {
+    let fixture = Fixture::new();
+    let original = open_directory(&fixture.target);
+    let evidence = directory_evidence(&original).unwrap();
+    let other = fixture.root.join("other");
+    mkdir(&other).unwrap();
+    assert_ne!(
+        directory_evidence(&open_directory(&other)).unwrap(),
+        evidence
+    );
+    let file = fixture.root.join("ordinary-file");
+    fs::write(&file, b"not a directory").unwrap();
+    assert!(directory_evidence(&File::open(file).unwrap()).is_err());
 }

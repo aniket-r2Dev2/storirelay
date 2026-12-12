@@ -2,7 +2,7 @@
 //! Caller must authorize roots and exclude hostile namespace mutations.
 
 use crate::directory::{DirectoryError, DirectoryParent};
-use crate::journal::{Journal, JournalError};
+use crate::journal::{Journal, JournalError, NativeRoots};
 use crate::local_copy::{
     CopyBatch, CopyFailure, CopyItem, LocalDestination, LocalSource, PlanError, execute_batch,
 };
@@ -11,7 +11,7 @@ use crate::manifest::{Manifest, ManifestKind};
 use crate::provider::{ObjectKey, OpaqueId, ProviderInstanceId};
 use crate::provider_io::{DestinationName, ProviderError};
 use crate::published::PublishedReceipt;
-use crate::root_identity::{RootError, RootWitness, validate_disjoint};
+use crate::root_identity::{RootError, RootWitness, directory_evidence, validate_disjoint};
 #[cfg(any(target_os = "macos", windows))]
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -132,7 +132,7 @@ fn check_roots(
     source: &LocalSource,
     target: &TreeTarget<'_>,
     manifest: &LocalManifest,
-) -> Result<(), TreeFailure> {
+) -> Result<NativeRoots, TreeFailure> {
     let source_root = &manifest.root;
     source_root
         .check_handle(source.root_handle())
@@ -155,7 +155,15 @@ fn check_roots(
         .map_err(TreeFailure::Root)?;
     #[cfg(any(target_os = "macos", windows))]
     let roots = [&manifest.root, &destination, &staging];
-    validate_disjoint(&roots).map_err(TreeFailure::Root)
+    validate_disjoint(&roots).map_err(TreeFailure::Root)?;
+    Ok(NativeRoots {
+        source: directory_evidence(source.root_handle()).map_err(TreeFailure::Root)?,
+        destination_parent: directory_evidence(&handle).map_err(TreeFailure::Root)?,
+        #[cfg(target_os = "linux")]
+        staging: None,
+        #[cfg(any(target_os = "macos", windows))]
+        staging: Some(directory_evidence(target.staging).map_err(TreeFailure::Root)?),
+    })
 }
 
 /// Copy a reviewed local manifest into a fresh child folder. Never merge into
@@ -216,10 +224,10 @@ fn execute_tree_inner(
     if cancel.load(Ordering::Acquire) {
         return Err(TreeStartError::Target(TreeFailure::Cancelled));
     }
-    check_roots(source, target, local).map_err(TreeStartError::Target)?;
+    let roots = check_roots(source, target, local).map_err(TreeStartError::Target)?;
     if let Some(journal) = journal.as_deref_mut() {
         journal
-            .begin_root()
+            .begin_bound_root(roots)
             .map_err(|e| TreeStartError::Target(TreeFailure::Journal(e)))?;
     }
     let root = target
@@ -227,8 +235,13 @@ fn execute_tree_inner(
         .create_child(folder)
         .map_err(|e| TreeStartError::Target(TreeFailure::Directory(e)))?;
     if let Some(journal) = journal.as_deref_mut() {
+        let handle = root
+            .try_clone_handle()
+            .map_err(|e| TreeStartError::Target(TreeFailure::Directory(e)))?;
+        let created = directory_evidence(&handle)
+            .map_err(|e| TreeStartError::Target(TreeFailure::Root(e)))?;
         journal
-            .record_root()
+            .record_bound_root(roots, created)
             .map_err(|e| TreeStartError::Target(TreeFailure::Journal(e)))?;
     }
     let mut stack = vec![(PathBuf::new(), root, 0usize)];

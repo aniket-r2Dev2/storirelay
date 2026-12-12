@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const APPLICATION_ID: i32 = 0x5354524c;
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalError {
@@ -59,6 +59,87 @@ pub struct Checkpoint {
     pub checksum: Option<Sha256Digest>,
 }
 
+/// Native identifier bytes are comparison evidence only, not authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeRoots {
+    pub source: [u8; 17],
+    pub destination_parent: [u8; 17],
+    pub staging: Option<[u8; 17]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootEvidence {
+    pub roots: NativeRoots,
+    pub created: Option<[u8; 17]>,
+}
+
+fn valid_identity(id: &[u8; 17], platform: u8) -> bool {
+    id[0] == platform && matches!(platform, 1..=3) && id[9..].iter().any(|&b| b != 0)
+}
+
+impl NativeRoots {
+    fn valid(self) -> bool {
+        let platform = self.source[0];
+        valid_identity(&self.source, platform)
+            && valid_identity(&self.destination_parent, platform)
+            && self.source != self.destination_parent
+            && match self.staging {
+                None => platform == 1,
+                Some(id) => {
+                    platform != 1
+                        && valid_identity(&id, platform)
+                        && id != self.source
+                        && id != self.destination_parent
+                }
+            }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn encode(self) -> Vec<u8> {
+        let mut bytes = self.source.to_vec();
+        bytes.extend_from_slice(&self.destination_parent);
+        if let Some(staging) = self.staging {
+            bytes.extend_from_slice(&staging);
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, JournalError> {
+        if !matches!(bytes.len(), 34 | 51) {
+            return Err(JournalError::InvalidRecord);
+        }
+        let roots = Self {
+            source: bytes[..17]
+                .try_into()
+                .map_err(|_| JournalError::InvalidRecord)?,
+            destination_parent: bytes[17..34]
+                .try_into()
+                .map_err(|_| JournalError::InvalidRecord)?,
+            staging: if bytes.len() == 51 {
+                Some(
+                    bytes[34..]
+                        .try_into()
+                        .map_err(|_| JournalError::InvalidRecord)?,
+                )
+            } else {
+                None
+            },
+        };
+        if !roots.valid() {
+            return Err(JournalError::InvalidRecord);
+        }
+        Ok(roots)
+    }
+
+    fn valid_created(self, id: [u8; 17]) -> bool {
+        valid_identity(&id, self.source[0])
+            && id != self.source
+            && id != self.destination_parent
+            && self.staging != Some(id)
+            && id[1..9] == self.destination_parent[1..9]
+    }
+}
+
 pub struct Journal {
     db: Connection,
 }
@@ -70,7 +151,12 @@ CREATE TABLE job (
     source_root TEXT NOT NULL,
     destination_folder TEXT NOT NULL,
     entry_count INTEGER NOT NULL CHECK(entry_count BETWEEN 0 AND 10000),
-    root_state INTEGER NOT NULL DEFAULT 0 CHECK(root_state BETWEEN 0 AND 2)
+    root_state INTEGER NOT NULL DEFAULT 0 CHECK(root_state BETWEEN 0 AND 2),
+    native_roots BLOB CHECK(native_roots IS NULL OR length(native_roots) IN (34,51)),
+    created_root BLOB CHECK(created_root IS NULL OR length(created_root) = 17),
+    CHECK(native_roots IS NULL OR root_state IN (1,2)),
+    CHECK(created_root IS NULL OR (native_roots IS NOT NULL AND root_state = 2)),
+    CHECK(native_roots IS NULL OR root_state <> 2 OR created_root IS NOT NULL)
 ) STRICT;
 CREATE TABLE entry (
     ordinal INTEGER PRIMARY KEY CHECK(ordinal BETWEEN 0 AND 9999),
@@ -190,6 +276,7 @@ impl Journal {
         configure(&db)?;
         let journal = Self { db };
         journal.root_checkpoint()?;
+        journal.root_evidence()?;
         journal.checkpoints()?;
         Ok(journal)
     }
@@ -313,12 +400,87 @@ impl Journal {
         }
     }
 
+    /// Read persisted native IDs, never proof that a filesystem object still exists.
+    /// None denotes a pending or explicitly unbound low-level journal.
+    pub fn root_evidence(&self) -> Result<Option<RootEvidence>, JournalError> {
+        let (state, roots, created): (i64, Option<Vec<u8>>, Option<Vec<u8>>) = self.db.query_row(
+            "SELECT root_state,native_roots,created_root FROM job WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let Some(roots) = roots else {
+            return if created.is_none() {
+                Ok(None)
+            } else {
+                Err(JournalError::InvalidRecord)
+            };
+        };
+        let roots = NativeRoots::decode(&roots)?;
+        let created = match (state, created) {
+            (1, None) => None,
+            (2, Some(bytes)) => {
+                let id = bytes.try_into().map_err(|_| JournalError::InvalidRecord)?;
+                if !roots.valid_created(id) {
+                    return Err(JournalError::InvalidRecord);
+                }
+                Some(id)
+            }
+            _ => return Err(JournalError::InvalidRecord),
+        };
+        Ok(Some(RootEvidence { roots, created }))
+    }
+
+    /// Atomically bind authorized root evidence and record creation intent.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn begin_bound_root(&mut self, roots: NativeRoots) -> Result<(), JournalError> {
+        if !roots.valid() {
+            return Err(JournalError::InvalidRecord);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE job SET root_state=1,native_roots=?1 WHERE id=1 AND root_state=0 AND native_roots IS NULL AND NOT EXISTS (SELECT 1 FROM entry WHERE state<>0)",
+            [roots.encode()],
+        )?;
+        if changed != 1 {
+            return Err(JournalError::InvalidTransition);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record the identity of the exclusively created child and its completion.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn record_bound_root(
+        &mut self,
+        roots: NativeRoots,
+        created: [u8; 17],
+    ) -> Result<(), JournalError> {
+        if !roots.valid() || !roots.valid_created(created) {
+            return Err(JournalError::InvalidRecord);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE job SET root_state=2,created_root=?2 WHERE id=1 AND root_state=1 AND native_roots=?1 AND created_root IS NULL AND NOT EXISTS (SELECT 1 FROM entry WHERE state<>0)",
+            params![roots.encode(), created.as_slice()],
+        )?;
+        if changed != 1 {
+            return Err(JournalError::InvalidTransition);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Unbound low-level intent, not eligible for native identity reconciliation.
     /// Commit root creation intent before attempting exclusive mkdir.
     pub fn begin_root(&mut self) -> Result<(), JournalError> {
         self.transition_root(0, 1)
     }
 
-    /// Call only after successful exclusive creation of the intended root.
+    /// Unbound low-level completion; cannot complete a native-bound root.
     pub fn record_root(&mut self) -> Result<(), JournalError> {
         self.transition_root(1, 2)
     }
@@ -328,7 +490,7 @@ impl Journal {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE job SET root_state=?2 WHERE id=1 AND root_state=?1 AND NOT EXISTS (SELECT 1 FROM entry WHERE state<>0)",
+            "UPDATE job SET root_state=?2 WHERE id=1 AND root_state=?1 AND native_roots IS NULL AND NOT EXISTS (SELECT 1 FROM entry WHERE state<>0)",
             params![from, to],
         )?;
         if changed != 1 {
@@ -501,6 +663,87 @@ mod tests {
             expected_checksum_matched: false,
             evidence: CommitEvidence::LocalOnly,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn synthetic_id(index: u8) -> [u8; 17] {
+        let mut id = [0; 17];
+        id[0] = 1;
+        id[1] = 9;
+        id[9] = index;
+        id
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn bound_root_rejects_mismatch_and_preserves_evidence() {
+        let fixture = Fixture::new();
+        let mut journal =
+            Journal::create(&fixture.path(), &fixture.manifest("source"), &folder()).unwrap();
+        let roots = NativeRoots {
+            source: synthetic_id(1),
+            destination_parent: synthetic_id(2),
+            staging: None,
+        };
+        let mut other = roots;
+        other.destination_parent = synthetic_id(4);
+        assert_eq!(journal.root_evidence().unwrap(), None);
+        journal.begin_bound_root(roots).unwrap();
+        assert_eq!(
+            journal.begin_bound_root(other),
+            Err(JournalError::InvalidTransition)
+        );
+        assert_eq!(
+            journal.record_bound_root(other, synthetic_id(3)),
+            Err(JournalError::InvalidTransition)
+        );
+        assert_eq!(
+            journal.record_bound_root(roots, roots.source),
+            Err(JournalError::InvalidRecord)
+        );
+        assert_eq!(journal.record_root(), Err(JournalError::InvalidTransition));
+        drop(journal);
+        let mut journal = Journal::open(&fixture.path()).unwrap();
+        assert_eq!(
+            journal.root_evidence().unwrap(),
+            Some(RootEvidence {
+                roots,
+                created: None,
+            })
+        );
+        journal.record_bound_root(roots, synthetic_id(3)).unwrap();
+        drop(journal);
+        let journal = Journal::open(&fixture.path()).unwrap();
+        assert_eq!(
+            journal.root_evidence().unwrap(),
+            Some(RootEvidence {
+                roots,
+                created: Some(synthetic_id(3)),
+            })
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn malformed_native_evidence_is_rejected_on_reopen() {
+        let fixture = Fixture::new();
+        let mut journal =
+            Journal::create(&fixture.path(), &fixture.manifest("source"), &folder()).unwrap();
+        let roots = NativeRoots {
+            source: synthetic_id(1),
+            destination_parent: synthetic_id(2),
+            staging: None,
+        };
+        journal.begin_bound_root(roots).unwrap();
+        journal
+            .db
+            .execute("UPDATE job SET native_roots=zeroblob(34)", [])
+            .unwrap();
+        drop(journal);
+        assert!(matches!(
+            Journal::open(&fixture.path()),
+            Err(JournalError::InvalidRecord)
+        ));
     }
 
     #[test]
