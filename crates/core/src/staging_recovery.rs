@@ -82,7 +82,9 @@ pub fn acquire_bound_staging_lease(
     session: &DirectoryParent,
     session_path: &Path,
 ) -> Result<BoundStagingLease, BoundLeaseError> {
-    let state = journal.root_checkpoint().map_err(BoundLeaseError::Journal)?;
+    let state = journal
+        .root_checkpoint()
+        .map_err(BoundLeaseError::Journal)?;
     let evidence = journal
         .root_evidence()
         .map_err(BoundLeaseError::Journal)?

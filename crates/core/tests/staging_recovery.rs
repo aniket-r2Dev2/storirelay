@@ -143,12 +143,8 @@ impl Fixture {
     fn journal(&self, session: &PrivateStaging, conflict: bool) -> Journal {
         let manifest = self.manifest();
         let folder = DestinationName::new("copy").unwrap();
-        let mut journal = Journal::create(
-            &self.root.join("job.sqlite"),
-            manifest.manifest(),
-            &folder,
-        )
-        .unwrap();
+        let mut journal =
+            Journal::create(&self.root.join("job.sqlite"), manifest.manifest(), &folder).unwrap();
         let source = LocalSource::from_directory(open_directory(&self.source)).unwrap();
         let destination = parent(&self.target);
         let staging = session.try_clone_handle().unwrap();
