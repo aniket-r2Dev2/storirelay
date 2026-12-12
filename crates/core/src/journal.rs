@@ -287,11 +287,11 @@ impl Journal {
         &self,
         folder: &DestinationName,
     ) -> Result<bool, JournalError> {
-        let recorded: String = self.db.query_row(
-            "SELECT destination_folder FROM job WHERE id=1",
-            [],
-            |row| row.get(0),
-        )?;
+        let recorded: String =
+            self.db
+                .query_row("SELECT destination_folder FROM job WHERE id=1", [], |row| {
+                    row.get(0)
+                })?;
         Ok(recorded == folder.as_str())
     }
 
