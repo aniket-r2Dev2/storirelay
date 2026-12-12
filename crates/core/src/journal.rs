@@ -323,6 +323,52 @@ impl Journal {
         Ok(rows.next()?.is_none())
     }
 
+    /// Compare only a local metadata mapping across discovery snapshots.
+    /// Snapshot IDs must not be reused as durable object identities.
+    /// This is advisory and must be paired with native root evidence.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn matches_local_mapping(
+        &self,
+        manifest: &Manifest,
+        folder: &DestinationName,
+    ) -> Result<bool, JournalError> {
+        let job: (String, i64) = self.db.query_row(
+            "SELECT destination_folder,entry_count FROM job WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if job.0 != folder.as_str() || job.1 != manifest.entries().len() as i64 {
+            return Ok(false);
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT relative_path,source_version,kind,expected_bytes FROM entry ORDER BY ordinal",
+        )?;
+        let mut rows = stmt.query([])?;
+        for entry in manifest.entries() {
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            let (kind, bytes) = match entry.kind {
+                ManifestKind::Directory => (0, None),
+                ManifestKind::File { bytes } => {
+                    let Ok(bytes) = i64::try_from(bytes) else {
+                        return Ok(false);
+                    };
+                    (1, Some(bytes))
+                }
+            };
+            if entry.revision.version.is_some()
+                || row.get::<_, Option<String>>(1)?.is_some()
+                || row.get::<_, String>(0)? != relative_text(entry.path.as_path())?
+                || row.get::<_, i64>(2)? != kind
+                || row.get::<_, Option<i64>>(3)? != bytes
+            {
+                return Ok(false);
+            }
+        }
+        Ok(rows.next()?.is_none())
+    }
+
     pub fn checkpoints(&self) -> Result<Vec<Checkpoint>, JournalError> {
         let count: i64 = self
             .db

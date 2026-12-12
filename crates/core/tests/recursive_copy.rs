@@ -83,9 +83,13 @@ impl Fixture {
     }
 
     fn manifest(&self) -> LocalManifest {
+        self.manifest_in("source")
+    }
+
+    fn manifest_in(&self, instance: &str) -> LocalManifest {
         LocalManifest::snapshot(
             &self.source,
-            namespace("source"),
+            namespace(instance),
             NonZeroUsize::new(100).unwrap(),
             ManifestLimits {
                 entries: 100,
@@ -697,7 +701,8 @@ fn reopened_root_comparison_is_advisory_and_read_only() {
     drop(journal);
     drop(manifest);
     let journal = Journal::open(&path).unwrap();
-    let reviewed = fixture.manifest();
+    let reviewed = fixture.manifest_in("fresh-snapshot");
+    assert!(!journal.matches_manifest(reviewed.manifest(), &folder).unwrap());
     let before = journal.checkpoints().unwrap();
     let roots = journal.root_evidence().unwrap();
     let child =
@@ -720,6 +725,12 @@ fn reopened_root_comparison_is_advisory_and_read_only() {
     assert_eq!(
         fixture.compare(&reviewed, &journal, "copy", Some(&other)),
         Err(TreeFailure::Root(RootError::Mismatch))
+    );
+    fs::rename(fixture.source.join("file"), fixture.source.join("renamed")).unwrap();
+    let changed = fixture.manifest_in("changed-snapshot");
+    assert_eq!(
+        fixture.compare(&changed, &journal, "copy", Some(&child)),
+        Err(TreeFailure::InvalidManifest)
     );
     assert_eq!(journal.checkpoints().unwrap(), before);
     assert_eq!(journal.root_evidence().unwrap(), roots);
@@ -794,4 +805,33 @@ fn comparison_rejects_replaced_created_root() {
     );
     assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Created);
     assert!(fixture.target.join("original").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn comparison_rejects_link_to_original_created_root() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let manifest = fixture.manifest();
+    let folder = DestinationName::new("copy").unwrap();
+    let mut journal = Journal::create(
+        &fixture.root.join("inspect.sqlite"),
+        manifest.manifest(),
+        &folder,
+    )
+    .unwrap();
+    fixture
+        .execute_with_journal(&manifest, false, Some(&mut journal))
+        .unwrap();
+    let copy = fixture.target.join("copy");
+    let original = fixture.target.join("original");
+    fs::rename(&copy, &original).unwrap();
+    symlink(&original, &copy).unwrap();
+    let child = DirectoryParent::from_directory(open_directory(&original)).unwrap();
+    assert_eq!(
+        fixture.compare(&manifest, &journal, "copy", Some(&child)),
+        Err(TreeFailure::Root(RootError::Mismatch))
+    );
+    assert!(fs::symlink_metadata(&copy).unwrap().file_type().is_symlink());
+    assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Created);
 }

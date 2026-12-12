@@ -176,7 +176,8 @@ pub enum RootComparison {
 }
 
 /// Compare a reopened journal against freshly authorized handles and an
-/// explicitly reviewed local manifest. The caller must hold exclusive job
+/// explicitly reviewed local metadata mapping (not snapshot-scoped IDs).
+/// The caller must hold exclusive job
 /// ownership and exclude concurrent namespace/permission changes. Native IDs
 /// can be reused; matching IDs are not durable authorization. No filesystem
 /// mutation or checkpoint update is performed. A Started root is unresolved
@@ -192,7 +193,7 @@ pub fn compare_journal_roots(
     created: Option<&DirectoryParent>,
 ) -> Result<RootComparison, TreeFailure> {
     if !journal
-        .matches_manifest(local.manifest(), folder)
+        .matches_local_mapping(local.manifest(), folder)
         .map_err(TreeFailure::Journal)?
     {
         return Err(TreeFailure::InvalidManifest);
