@@ -13,6 +13,7 @@ use storirelay_core::provider::{OpaqueId, ProviderInstanceId};
 use storirelay_core::provider_io::{CommitEvidence, DestinationName};
 use storirelay_core::recovery_roots::{
     AuthorizedRoot, RecoveryRootError, RecoveryRoots, inspect_recovery_roots,
+    inspect_reviewed_recovery_roots,
 };
 use storirelay_core::recursive_copy::{
     Completion, TreeFailure, TreeReport, TreeStartError, TreeTarget, execute_tree,
@@ -86,9 +87,13 @@ impl Fixture {
     }
 
     fn manifest(&self) -> LocalManifest {
+        self.manifest_in("source")
+    }
+
+    fn manifest_in(&self, instance: &str) -> LocalManifest {
         LocalManifest::snapshot(
             &self.source,
-            namespace("source"),
+            namespace(instance),
             NonZeroUsize::new(100).unwrap(),
             ManifestLimits {
                 entries: 100,
@@ -901,4 +906,97 @@ fn recovery_rejects_path_witness_for_different_parent_handle() {
         Err(RecoveryRootError::Root(RootError::Mismatch))
     );
     assert!(fs::read_dir(other).unwrap().next().is_none());
+}
+
+fn inspect_reviewed(
+    fixture: &Fixture,
+    journal: &Journal,
+    reviewed: &LocalManifest,
+) -> Result<(), RecoveryRootError> {
+    let source = open_directory(&fixture.source);
+    let parent = open_directory(&fixture.target);
+    #[cfg(any(target_os = "macos", windows))]
+    let staging = open_directory(&fixture.staging);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &parent,
+            path: &fixture.target,
+        },
+        #[cfg(target_os = "linux")]
+        staging: None,
+        #[cfg(any(target_os = "macos", windows))]
+        staging: Some(AuthorizedRoot {
+            handle: &staging,
+            path: &fixture.staging,
+        }),
+    };
+    inspect_reviewed_recovery_roots(
+        journal,
+        &DestinationName::new("copy").unwrap(),
+        &roots,
+        reviewed,
+    )
+}
+
+#[test]
+fn recovery_review_accepts_new_snapshot_ids_but_not_changed_mapping() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let before = journal.checkpoints().unwrap();
+    let evidence = journal.root_evidence().unwrap();
+    let fresh = fixture.manifest_in("fresh-review");
+    assert!(
+        !journal
+            .matches_manifest(fresh.manifest(), &DestinationName::new("copy").unwrap())
+            .unwrap()
+    );
+    assert_eq!(inspect_reviewed(&fixture, &journal, &fresh), Ok(()));
+    fs::write(fixture.source.join("file"), b"longer").unwrap();
+    assert_eq!(
+        inspect_reviewed(&fixture, &journal, &fixture.manifest()),
+        Err(RecoveryRootError::MappingMismatch)
+    );
+    fs::write(fixture.source.join("file"), b"abc").unwrap();
+    fs::rename(fixture.source.join("file"), fixture.source.join("renamed")).unwrap();
+    assert_eq!(
+        inspect_reviewed(&fixture, &journal, &fixture.manifest()),
+        Err(RecoveryRootError::MappingMismatch)
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.root_evidence().unwrap(), evidence);
+    assert_eq!(fs::read(fixture.target.join("copy/file")).unwrap(), b"abc");
+}
+
+#[test]
+fn recovery_review_rejects_manifest_from_another_root() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let other = Fixture::new();
+    fs::write(other.source.join("file"), b"abc").unwrap();
+    assert_eq!(
+        inspect_reviewed(&fixture, &journal, &other.manifest()),
+        Err(RecoveryRootError::Root(RootError::Mismatch))
+    );
+}
+
+#[test]
+fn recovery_review_rejects_added_entries_and_changed_kind() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    mkdir(&fixture.source.join("extra")).unwrap();
+    assert_eq!(
+        inspect_reviewed(&fixture, &journal, &fixture.manifest()),
+        Err(RecoveryRootError::MappingMismatch)
+    );
+    fs::remove_dir(fixture.source.join("extra")).unwrap();
+    fs::remove_file(fixture.source.join("file")).unwrap();
+    mkdir(&fixture.source.join("file")).unwrap();
+    assert_eq!(
+        inspect_reviewed(&fixture, &journal, &fixture.manifest()),
+        Err(RecoveryRootError::MappingMismatch)
+    );
 }

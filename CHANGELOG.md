@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Compare freshly reviewed local metadata mappings against journal records without relying on snapshot IDs or authorizing recovery.
 - Add advisory read-only recovery root inspection with fresh handle checks, handle-relative child lookup, exact folder matching and conservative refusal of missing, substituted or uncertain roots.
 - Persist platform-tagged native directory identity evidence with root intent and exclusive child completion; no automatic recovery or authorization.
 - Fresh journaled recursive execution with durable root creation intent and ordered entry checkpoints; refuse interrupted roots rather than retrying.
