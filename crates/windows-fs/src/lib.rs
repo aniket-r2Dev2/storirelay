@@ -159,6 +159,17 @@ fn open_component_with(
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+/// Open one existing non-reparse child directory relative to an authorized
+/// parent. No creation, write access or fallback to an ambient path.
+pub fn open_child_directory(parent: &File, name: &str) -> io::Result<File> {
+    let volume = directory_identity(parent)?.0;
+    let child = open_component(parent, name, true)?;
+    if directory_identity(&child)?.0 != volume {
+        return Err(denied());
+    }
+    Ok(child)
+}
+
 /// Open a regular file by individual relative components. All intermediate
 /// directory handles stay open with delete/write sharing denied until the final
 /// file is opened. The caller owns root authorization; the result is authority
