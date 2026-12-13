@@ -88,8 +88,8 @@ pub(crate) fn stage_evidence(
     };
     #[cfg(windows)]
     let (volume, index) = {
-        let (volume, index) =
-            storirelay_windows_fs::private_stage_identity(file).map_err(|_| ProviderError::Changed)?;
+        let (volume, index) = storirelay_windows_fs::private_stage_identity(file)
+            .map_err(|_| ProviderError::Changed)?;
         (u64::from(volume), index)
     };
     if index == 0
