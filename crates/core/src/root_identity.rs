@@ -60,6 +60,54 @@ pub fn directory_evidence(handle: &File) -> Result<[u8; 17], RootError> {
     Ok(bytes)
 }
 
+/// Observe an already-open private stage. Native adapters must additionally
+/// validate their stage namespace and privacy before calling this function.
+pub(crate) fn stage_evidence(
+    directory: &File,
+    file: &File,
+    name: Option<&str>,
+) -> Result<crate::provider_io::NativeStageEvidence, crate::provider_io::ProviderError> {
+    use crate::provider_io::{NativeStageEvidence, ProviderError};
+    let directory = directory_evidence(directory).map_err(|_| ProviderError::Changed)?;
+    #[cfg(unix)]
+    let (volume, index) = {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(|_| ProviderError::Io)?;
+        #[cfg(target_os = "linux")]
+        let expected_links = 0;
+        #[cfg(target_os = "macos")]
+        let expected_links = 1;
+        if !metadata.is_file()
+            || metadata.nlink() != expected_links
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(ProviderError::Changed);
+        }
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(windows)]
+    let (volume, index) = {
+        let (volume, index) =
+            storirelay_windows_fs::private_stage_identity(file).map_err(|_| ProviderError::Changed)?;
+        (u64::from(volume), index)
+    };
+    if index == 0
+        || directory[1..9] != volume.to_le_bytes()
+        || directory[9..] == index.to_le_bytes()
+        || (name.is_none() != cfg!(target_os = "linux"))
+    {
+        return Err(ProviderError::Changed);
+    }
+    let mut identity = directory;
+    identity[9..].copy_from_slice(&index.to_le_bytes());
+    Ok(NativeStageEvidence {
+        directory,
+        file: identity,
+        name: name.map(str::to_owned),
+    })
+}
+
 #[cfg(unix)]
 pub(crate) fn open_directory(path: &Path) -> Result<File, RootError> {
     let fd = rustix::fs::open(

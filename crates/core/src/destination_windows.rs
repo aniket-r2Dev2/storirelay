@@ -21,6 +21,7 @@ struct WindowsStage {
     directory: File,
     staging: File,
     file: File,
+    temporary: String,
     name: DestinationName,
     sealed: bool,
     pending: bool,
@@ -114,6 +115,7 @@ impl Destination for WindowsDestination {
                 directory,
                 staging,
                 file,
+                temporary,
                 name: name.clone(),
                 sealed: false,
                 pending: true,
@@ -158,6 +160,13 @@ impl Write for WindowsStage {
 }
 
 impl StagedWrite for WindowsStage {
+    fn native_stage_evidence(
+        &self,
+    ) -> Result<crate::provider_io::NativeStageEvidence, ProviderError> {
+        self.check_privacy()?;
+        crate::root_identity::stage_evidence(&self.staging, &self.file, Some(&self.temporary))
+    }
+
     fn open_verification_read(&mut self) -> Result<Box<dyn Read + Send + '_>, ProviderError> {
         self.check_privacy()?;
         self.file

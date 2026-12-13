@@ -138,6 +138,12 @@ impl Write for LinuxStage {
 }
 
 impl StagedWrite for LinuxStage {
+    fn native_stage_evidence(
+        &self,
+    ) -> Result<crate::provider_io::NativeStageEvidence, ProviderError> {
+        crate::root_identity::stage_evidence(&self.directory, &self.file, None)
+    }
+
     fn open_verification_read(&mut self) -> Result<Box<dyn Read + Send + '_>, ProviderError> {
         self.file
             .seek(SeekFrom::Start(0))

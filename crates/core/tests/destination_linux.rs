@@ -308,3 +308,32 @@ fn empty_file_publishes_and_existing_file_is_not_replaced() {
     assert_eq!(receipt.bytes, 0);
     assert_eq!(fs::metadata(fixture.0.join("empty")).unwrap().len(), 0);
 }
+
+#[test]
+fn live_native_stage_evidence_distinguishes_concurrent_stages() {
+    let fixture = Fixture::new();
+    let adapter = fixture.destination();
+    let key = root("a", "root");
+    let mut first = adapter.begin_create(&key, &name("first")).unwrap();
+    let second = adapter.begin_create(&key, &name("second")).unwrap();
+    let evidence = first.native_stage_evidence().unwrap();
+    let other = second.native_stage_evidence().unwrap();
+    assert_eq!(evidence.directory(), other.directory());
+    assert_ne!(evidence.file(), other.file());
+    assert_ne!(evidence.directory(), evidence.file());
+    assert_eq!(evidence.name(), None);
+    assert_eq!(other.name(), None);
+    assert!(fixture.empty());
+    first.write_all(b"abc").unwrap();
+    assert_eq!(first.native_stage_evidence().unwrap(), evidence);
+    {
+        let mut reader = first.open_verification_read().unwrap();
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"abc");
+    }
+    assert_eq!(first.native_stage_evidence().unwrap(), evidence);
+    first.abort().unwrap();
+    second.abort().unwrap();
+    assert!(fixture.empty());
+}

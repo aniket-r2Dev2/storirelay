@@ -473,3 +473,33 @@ fn provisioned_handle_rejects_permission_change_and_path_replacement() {
     ));
     assert!(moved.is_dir());
 }
+
+#[test]
+fn live_native_stage_evidence_distinguishes_concurrent_stages() {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter();
+    let key = key("a");
+    let mut first = adapter.begin_create(&key, &name("first")).unwrap();
+    let second = adapter.begin_create(&key, &name("second")).unwrap();
+    let evidence = first.native_stage_evidence().unwrap();
+    let other = second.native_stage_evidence().unwrap();
+    assert_eq!(evidence.directory(), other.directory());
+    assert_ne!(evidence.file(), other.file());
+    assert_ne!(evidence.directory(), evidence.file());
+    let temporary = evidence.name().unwrap();
+    assert!(temporary.starts_with(".storirelay-"));
+    assert_ne!(evidence.name(), other.name());
+    assert!(fixture.stage.join(temporary).exists());
+    first.write_all(b"abc").unwrap();
+    assert_eq!(first.native_stage_evidence().unwrap(), evidence);
+    {
+        let mut reader = first.open_verification_read().unwrap();
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"abc");
+    }
+    assert_eq!(first.native_stage_evidence().unwrap(), evidence);
+    first.abort().unwrap();
+    second.abort().unwrap();
+    assert!(fixture.empty_stage());
+}

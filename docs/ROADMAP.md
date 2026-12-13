@@ -39,6 +39,7 @@ Versions are sequencing, not dates. Every milestone needs tests and review; unch
 - [x] Persist native source, destination-parent, private staging-directory and exclusively created child identity evidence atomically with root checkpoints; reject malformed and mismatched bindings.
 - [x] Advisory read-only recovery root inspection using newly authorized handles, journal folder spelling and recorded native IDs; reject unbound or uncertain creation, missing/replaced child and root mismatch; native handle-relative child lookup rejects links/reparses and cross-volume children.
 - [x] Advisory reviewed local manifest comparison across discovery snapshots; compare relative paths, entry kinds and lengths, reject unsupported revisions and mismatched pinned source roots without trusting snapshot IDs.
+- [x] Capture point-in-time native identity and generated name evidence from live private stages on all three platforms; unnamed Linux stages explicitly have no name. No persistence or recovery authority.
 - [ ] Platform reauthorization and bookmark persistence across restart, assess native ID reuse and volume identity, session ownership, individual stage binding, receipt-to-stage reconciliation, crash cleanup and Windows namespace durability review.
 
 ## 0.3 Google Drive to iCloud MVP
