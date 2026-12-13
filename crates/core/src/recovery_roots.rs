@@ -3,6 +3,7 @@
 //! job ownership and exclude concurrent namespace changes throughout inspection.
 
 use crate::journal::{Journal, JournalError, NativeRoots};
+use crate::local_manifest::LocalManifest;
 use crate::provider_io::DestinationName;
 use crate::root_identity::{
     RootError, RootWitness, directory_evidence, open_child_directory, validate_disjoint,
@@ -25,6 +26,7 @@ pub struct RecoveryRoots<'a> {
 pub enum RecoveryRootError {
     Journal(JournalError),
     InvalidFolder,
+    MappingMismatch,
     Unbound,
     UncertainCreation,
     Root(RootError),
@@ -37,7 +39,32 @@ fn checked(root: &AuthorizedRoot<'_>) -> Result<RootWitness, RootError> {
     Ok(witness)
 }
 
+/// Compare a freshly reviewed local metadata manifest and its pinned source
+/// against the journal before checking the authorized recovery roots.
+/// Snapshot-scoped IDs are intentionally ignored; paths, kinds and sizes
+/// must match exactly, and durable provider revisions are not supported.
+/// This does not verify source content or authorize resume.
+pub fn inspect_reviewed_recovery_roots(
+    journal: &Journal,
+    folder: &DestinationName,
+    roots: &RecoveryRoots<'_>,
+    reviewed: &LocalManifest,
+) -> Result<(), RecoveryRootError> {
+    reviewed
+        .root
+        .check_handle(roots.source.handle)
+        .map_err(RecoveryRootError::Root)?;
+    if !journal
+        .matches_local_mapping(reviewed.manifest(), folder)
+        .map_err(RecoveryRootError::Journal)?
+    {
+        return Err(RecoveryRootError::MappingMismatch);
+    }
+    inspect_recovery_roots(journal, folder, roots)
+}
+
 /// Inspect the recorded root binding and the exact destination child name.
+/// This lower-level check does not compare the reviewed manifest.
 /// Requires caller-authorized handles and stable, trusted local namespaces.
 /// A successful observation is not proof of identity continuity, durability,
 /// file contents, or lease ownership. Does not modify files or checkpoints.
