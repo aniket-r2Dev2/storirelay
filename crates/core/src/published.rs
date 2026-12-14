@@ -41,7 +41,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), PublicationError> {
     }
 }
 
-fn verify_reader(
+pub(crate) fn verify_reader(
     reader: &mut dyn Read,
     receipt: &TransferReceipt,
     cancel: &AtomicBool,

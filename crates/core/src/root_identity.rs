@@ -60,6 +60,35 @@ pub fn directory_evidence(handle: &File) -> Result<[u8; 17], RootError> {
     Ok(bytes)
 }
 
+/// Observe a published regular file through its already-open read handle.
+/// Require single-link identity and the same volume as the authorized parent.
+pub(crate) fn published_file_evidence(
+    parent: &File,
+    file: &File,
+) -> Result<[u8; 17], RootError> {
+    let mut id = directory_evidence(parent)?;
+    #[cfg(unix)]
+    let (volume, index) = {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(|_| RootError::Unavailable)?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(RootError::Mismatch);
+        }
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(windows)]
+    let (volume, index) = {
+        let (volume, index) = storirelay_windows_fs::regular_file_identity(file)
+            .map_err(|_| RootError::Unavailable)?;
+        (u64::from(volume), index)
+    };
+    if index == 0 || id[1..9] != volume.to_le_bytes() || id[9..] == index.to_le_bytes() {
+        return Err(RootError::Mismatch);
+    }
+    id[9..].copy_from_slice(&index.to_le_bytes());
+    Ok(id)
+}
+
 /// Observe an already-open private stage. Native adapters must additionally
 /// validate their stage namespace and privacy before calling this function.
 pub(crate) fn stage_evidence(
