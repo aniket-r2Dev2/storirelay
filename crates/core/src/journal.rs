@@ -623,7 +623,9 @@ impl Journal {
         stage: NativeStageEvidence,
     ) -> Result<(), JournalError> {
         let ordinal = i64::try_from(index).map_err(|_| JournalError::InvalidTransition)?;
-        let root = self.root_evidence()?.ok_or(JournalError::InvalidTransition)?;
+        let root = self
+            .root_evidence()?
+            .ok_or(JournalError::InvalidTransition)?;
         let binding = StageBinding {
             index,
             destination_parent,
@@ -660,8 +662,8 @@ impl Journal {
         let mut rows = stmt.query([])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
-            let index = usize::try_from(row.get::<_, i64>(0)?)
-                .map_err(|_| JournalError::InvalidRecord)?;
+            let index =
+                usize::try_from(row.get::<_, i64>(0)?).map_err(|_| JournalError::InvalidRecord)?;
             let read_id = |column| -> Result<[u8; 17], JournalError> {
                 row.get::<_, Vec<u8>>(column)?
                     .try_into()
