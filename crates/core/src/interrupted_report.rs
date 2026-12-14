@@ -6,9 +6,7 @@ use crate::local_manifest::LocalManifest;
 use crate::manifest::ManifestKind;
 use crate::provider_io::DestinationName;
 use crate::published::PublicationError;
-use crate::receipt_reconciliation::{
-    ReceiptInspectionError, ReceiptObservation, inspect_published_receipt,
-};
+use crate::receipt_reconciliation::{ReceiptInspectionError, inspect_bound_receipt};
 use crate::recovery_roots::{RecoveryRootError, RecoveryRoots, inspect_reviewed_recovery_roots};
 #[cfg(any(target_os = "macos", windows))]
 use crate::staging_recovery::{BoundStagingLease, RemnantInspectionError, RemnantObservation};
@@ -108,10 +106,22 @@ pub fn inspect_interrupted_migration(
     }
     check_cancel()?;
     inspect_reviewed_recovery_roots(journal, folder, roots, reviewed).map_err(Error::Roots)?;
-    let root = journal.root_evidence().map_err(Error::Journal)?;
+    let root = journal
+        .root_evidence()
+        .map_err(Error::Journal)?
+        .ok_or(Error::Changed)?;
     let marker = journal.session_marker().map_err(Error::Journal)?;
     let checkpoints = journal.checkpoints().map_err(Error::Journal)?;
     let bindings = journal.stage_bindings().map_err(Error::Journal)?;
+    let entries = reviewed.manifest().entries();
+    if checkpoints.len() != entries.len()
+        || checkpoints
+            .iter()
+            .zip(entries)
+            .any(|(checkpoint, entry)| checkpoint.kind != entry.kind)
+    {
+        return Err(Error::Changed);
+    }
     let mut report = InterruptedReport {
         entries: checkpoints
             .iter()
@@ -182,24 +192,32 @@ pub fn inspect_interrupted_migration(
         }
         remaining -= reservation;
         report.attempted_receipts += 1;
-        entry.published = match inspect_published_receipt(
-            journal,
+        let binding = bindings
+            .binary_search_by_key(&checkpoint.index, |binding| binding.index)
+            .map(|index| &bindings[index])
+            .map_err(|_| Error::Changed)?;
+        let manifest_entry = entries.get(checkpoint.index).ok_or(Error::Changed)?;
+        entry.published = match inspect_bound_receipt(
             folder,
             roots,
-            reviewed,
-            checkpoint.index,
-            bytes,
+            manifest_entry,
+            &checkpoint,
+            binding,
+            root,
             cancel,
         ) {
-            Ok(ReceiptObservation::Match) => PublishedObservation::Match,
-            Ok(ReceiptObservation::NotVerified) => return Err(Error::Changed),
+            Ok(()) => PublishedObservation::Match,
             Err(ReceiptInspectionError::Cancelled)
             | Err(ReceiptInspectionError::Content(PublicationError::Cancelled)) => {
                 return Err(Error::Cancelled);
             }
             Err(ReceiptInspectionError::Roots(error)) => return Err(Error::Roots(error)),
             Err(ReceiptInspectionError::Journal(error)) => return Err(Error::Journal(error)),
-            Err(ReceiptInspectionError::InvalidEntry | ReceiptInspectionError::BudgetExceeded) => {
+            Err(
+                ReceiptInspectionError::InvalidEntry
+                | ReceiptInspectionError::BudgetExceeded
+                | ReceiptInspectionError::JournalChanged,
+            ) => {
                 return Err(Error::Changed);
             }
             Err(error) => PublishedObservation::MismatchOrUnavailable(error),
@@ -212,7 +230,7 @@ pub fn inspect_interrupted_migration(
     lease
         .recheck(journal)
         .map_err(|error| Error::Remnants(RemnantInspectionError::Lease(error)))?;
-    if journal.root_evidence().map_err(Error::Journal)? != root
+    if journal.root_evidence().map_err(Error::Journal)? != Some(root)
         || journal.session_marker().map_err(Error::Journal)? != marker
         || journal.checkpoints().map_err(Error::Journal)? != checkpoints
         || journal.stage_bindings().map_err(Error::Journal)? != bindings
