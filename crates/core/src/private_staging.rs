@@ -41,6 +41,19 @@ impl PrivateStaging {
         self.witness.path()
     }
 
+    /// Observe the identity of the held marker against the supplied stage handle.
+    /// The session guard remains borrowed throughout journaled execution.
+    pub(crate) fn marker_for(
+        &self,
+        directory: &File,
+    ) -> Result<[u8; 17], StagingError> {
+        self.witness
+            .check_handle(directory)
+            .map_err(StagingError::Root)?;
+        crate::staging_recovery::marker_identity(directory, &self._lease)
+            .map_err(StagingError::Permissions)
+    }
+
     /// Revalidate the pinned path and privacy before handing off a duplicate.
     /// Keep this session alive until every clone and adapter has finished.
     /// An unlocked lease is only a recovery candidate, not proof of inactivity.
