@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const APPLICATION_ID: i32 = 0x5354524c;
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalError {
@@ -185,6 +185,16 @@ fn valid_stage_binding(root: RootEvidence, binding: &StageBinding) -> bool {
         }
 }
 
+fn valid_marker(roots: NativeRoots, marker: [u8; 17]) -> bool {
+    roots.staging.is_some_and(|staging| {
+        valid_identity(&marker, staging[0])
+            && marker[1..9] == staging[1..9]
+            && marker != staging
+            && marker != roots.source
+            && marker != roots.destination_parent
+    })
+}
+
 pub struct Journal {
     db: Connection,
 }
@@ -199,6 +209,8 @@ CREATE TABLE job (
     root_state INTEGER NOT NULL DEFAULT 0 CHECK(root_state BETWEEN 0 AND 2),
     native_roots BLOB CHECK(native_roots IS NULL OR length(native_roots) IN (34,51)),
     created_root BLOB CHECK(created_root IS NULL OR length(created_root) = 17),
+    session_marker BLOB CHECK(session_marker IS NULL OR length(session_marker) = 17),
+    CHECK(session_marker IS NULL OR (native_roots IS NOT NULL AND root_state IN (1,2))),
     CHECK(native_roots IS NULL OR root_state IN (1,2)),
     CHECK(created_root IS NULL OR (native_roots IS NOT NULL AND root_state = 2)),
     CHECK(native_roots IS NULL OR root_state <> 2 OR created_root IS NOT NULL)
@@ -329,6 +341,7 @@ impl Journal {
         let journal = Self { db };
         journal.root_checkpoint()?;
         journal.root_evidence()?;
+        journal.session_marker()?;
         journal.checkpoints()?;
         journal.stage_bindings()?;
         Ok(journal)
@@ -546,21 +559,50 @@ impl Journal {
     /// Atomically bind authorized root evidence and record creation intent.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn begin_bound_root(&mut self, roots: NativeRoots) -> Result<(), JournalError> {
-        if !roots.valid() {
+        self.begin_bound_root_with_marker(roots, None)
+    }
+
+    /// Persist the live session marker in the same transaction as root intent.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn begin_bound_root_with_marker(
+        &mut self,
+        roots: NativeRoots,
+        marker: Option<[u8; 17]>,
+    ) -> Result<(), JournalError> {
+        if !roots.valid() || marker.is_some_and(|id| !valid_marker(roots, id)) {
             return Err(JournalError::InvalidRecord);
         }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE job SET root_state=1,native_roots=?1 WHERE id=1 AND root_state=0 AND native_roots IS NULL AND NOT EXISTS (SELECT 1 FROM entry WHERE state<>0)",
-            [roots.encode()],
+            "UPDATE job SET root_state=1,native_roots=?1,session_marker=?2 WHERE id=1 AND root_state=0 AND native_roots IS NULL AND session_marker IS NULL AND NOT EXISTS (SELECT 1 FROM entry WHERE state<>0)",
+            params![roots.encode(), marker.as_ref().map(|id| id.as_slice())],
         )?;
         if changed != 1 {
             return Err(JournalError::InvalidTransition);
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Historical marker identity, not proof of continuity or lease ownership.
+    /// None means that execution did not bind a live private session guard.
+    pub fn session_marker(&self) -> Result<Option<[u8; 17]>, JournalError> {
+        let bytes: Option<Vec<u8>> = self.db.query_row(
+            "SELECT session_marker FROM job WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let marker = bytes.try_into().map_err(|_| JournalError::InvalidRecord)?;
+        let root = self.root_evidence()?.ok_or(JournalError::InvalidRecord)?;
+        if !valid_marker(root.roots, marker) || root.created == Some(marker) {
+            return Err(JournalError::InvalidRecord);
+        }
+        Ok(Some(marker))
     }
 
     /// Record the identity of the exclusively created child and its completion.
@@ -570,7 +612,7 @@ impl Journal {
         roots: NativeRoots,
         created: [u8; 17],
     ) -> Result<(), JournalError> {
-        if !roots.valid() || !roots.valid_created(created) {
+        if !roots.valid() || !roots.valid_created(created) || self.session_marker()? == Some(created) {
             return Err(JournalError::InvalidRecord);
         }
         let tx = self
