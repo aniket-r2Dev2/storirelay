@@ -82,11 +82,6 @@ pub fn inspect_published_receipt(
         .root_evidence()
         .map_err(Error::Journal)?
         .ok_or(Error::InvalidEntry)?;
-    let mut parent =
-        open_child_directory(roots.destination_parent.handle, folder).map_err(Error::Root)?;
-    if Some(directory_evidence(&parent).map_err(Error::Root)?) != evidence.created {
-        return Err(Error::IdentityMismatch);
-    }
     let parts: Vec<&str> = entry
         .path
         .as_path()
@@ -94,16 +89,25 @@ pub fn inspect_published_receipt(
         .map(|part| part.to_str().ok_or(Error::InvalidEntry))
         .collect::<Result<_, _>>()?;
     let (name, directories) = parts.split_last().ok_or(Error::InvalidEntry)?;
-    for component in directories {
-        if cancel.load(Ordering::Acquire) {
-            return Err(Error::Cancelled);
+    let open_parent = || {
+        let mut parent =
+            open_child_directory(roots.destination_parent.handle, folder).map_err(Error::Root)?;
+        if Some(directory_evidence(&parent).map_err(Error::Root)?) != evidence.created {
+            return Err(Error::IdentityMismatch);
         }
-        let name = DestinationName::new(*component).map_err(Error::Open)?;
-        parent = open_child_directory(&parent, &name).map_err(Error::Root)?;
-    }
-    if directory_evidence(&parent).map_err(Error::Root)? != binding.destination_parent {
-        return Err(Error::IdentityMismatch);
-    }
+        for component in directories {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            let name = DestinationName::new(*component).map_err(Error::Open)?;
+            parent = open_child_directory(&parent, &name).map_err(Error::Root)?;
+        }
+        if directory_evidence(&parent).map_err(Error::Root)? != binding.destination_parent {
+            return Err(Error::IdentityMismatch);
+        }
+        Ok(parent)
+    };
+    let parent = open_parent()?;
     let path = RelativeFilePath::new(&[*name]).map_err(Error::Open)?;
     let local = LocalSource::from_directory(
         parent
@@ -130,7 +134,9 @@ pub fn inspect_published_receipt(
         return Err(Error::IdentityMismatch);
     }
     // Reopen the name while retaining the first handle, then recheck roots.
-    let reopened = local.open_checked(&path).map_err(Error::Open)?;
+    let rechecked_parent = open_parent()?;
+    let rechecked = LocalSource::from_directory(rechecked_parent).map_err(Error::Open)?;
+    let reopened = rechecked.open_checked(&path).map_err(Error::Open)?;
     if reopened.published_identity(&parent).map_err(Error::Root)? != binding.stage.file() {
         return Err(Error::IdentityMismatch);
     }

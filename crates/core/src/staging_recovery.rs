@@ -71,12 +71,13 @@ pub struct BoundStagingLease {
 }
 
 /// Acquire an existing marker for the exact staging directory recorded in a
-/// created, native-bound journal. The caller must separately authorize roots
+/// created, native-bound journal with a recorded live marker identity.
+/// The caller must separately authorize roots
 /// and hold exclusive job ownership, exclude namespace/ACL mutation, and
 /// ensure the directory is private and nonsynced. Never create a marker or
 /// open stage contents, modify checkpoints, or authorize resume/cleanup.
-/// Native IDs can be reused; this is cooperative exclusion, not durable
-/// session identity or evidence of an inactive process.
+/// Native IDs can be reused; this is cooperative exclusion and historical
+/// identity comparison, not proof of continuity or of an inactive process.
 pub fn acquire_bound_staging_lease(
     journal: &Journal,
     session: &DirectoryParent,
@@ -93,6 +94,10 @@ pub fn acquire_bound_staging_lease(
         return Err(BoundLeaseError::UncertainCreation);
     }
     let expected = evidence.roots.staging.ok_or(BoundLeaseError::Unbound)?;
+    let marker = journal
+        .session_marker()
+        .map_err(BoundLeaseError::Journal)?
+        .ok_or(BoundLeaseError::Unbound)?;
     let witness = RootWitness::capture(session_path).map_err(BoundLeaseError::Root)?;
     let directory = session
         .try_clone_handle()
@@ -127,12 +132,16 @@ pub fn acquire_bound_staging_lease(
     {
         return Err(BoundLeaseError::InvalidSession);
     }
+    if marker_identity(&directory, &lease).map_err(|_| BoundLeaseError::InvalidSession)? != marker {
+        return Err(BoundLeaseError::IdentityMismatch);
+    }
     witness
         .check_handle(&directory)
         .map_err(BoundLeaseError::Root)?;
     native::private_directory(&directory).map_err(|_| BoundLeaseError::InvalidSession)?;
     if directory_evidence(&directory).map_err(BoundLeaseError::Root)? != expected
         || journal.root_evidence().map_err(BoundLeaseError::Journal)? != Some(evidence)
+        || journal.session_marker().map_err(BoundLeaseError::Journal)? != Some(marker)
     {
         return Err(BoundLeaseError::IdentityMismatch);
     }
@@ -165,6 +174,18 @@ fn spend(remaining: &mut usize) -> Result<(), RecoveryError> {
         .checked_sub(1)
         .ok_or(RecoveryError::LimitExceeded)?;
     Ok(())
+}
+
+/// Inspect the already-held marker; never open a second lease or repair it.
+pub(crate) fn marker_identity(directory: &File, lease: &File) -> Result<[u8; 17], ProviderError> {
+    native::private_directory(directory).map_err(|_| ProviderError::Unauthorized)?;
+    #[cfg(target_os = "macos")]
+    native::validate_file(directory, LEASE_NAME, lease).map_err(|_| ProviderError::Changed)?;
+    if lease.metadata().map_err(|_| ProviderError::Io)?.len() != 0 {
+        return Err(ProviderError::Changed);
+    }
+    crate::root_identity::stage_evidence(directory, lease, Some(LEASE_NAME))
+        .map(|evidence| evidence.file())
 }
 
 pub(crate) fn create_lease(directory: &File) -> Result<File, ProviderError> {
@@ -314,7 +335,7 @@ mod native {
         Ok(file)
     }
 
-    fn validate_file(parent: &File, name: &str, file: &File) -> io::Result<()> {
+    pub(super) fn validate_file(parent: &File, name: &str, file: &File) -> io::Result<()> {
         let named = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let opened = fstat(file)?;
         if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile

@@ -2,6 +2,7 @@
 
 ## Unreleased
 - Inspect historical verified published receipts against recorded native stage and parent IDs, exact length and SHA-256, without checkpoint transitions or recovery actions.
+- Persist the held private session marker identity with root intent and require a matching marker during journal-bound lease acquisition on macOS and Windows.
 - Capture native live-stage identity evidence and persist immutable per-entry stage associations before streaming in journaled recursive execution; distinguish unnamed Linux stages from named private stages. No recovery mutation.
 - Hold an existing cooperative staging lease for a matching native-bound journal on macOS and Windows without authorizing recovery mutations.
 - Compare freshly reviewed local metadata mappings against journal records without relying on snapshot IDs or authorizing recovery.
