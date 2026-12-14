@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use storirelay_core::directory::DirectoryParent;
-use storirelay_core::journal::Journal;
+use storirelay_core::journal::{CheckpointState, Journal};
 use storirelay_core::local_copy::LocalSource;
 use storirelay_core::local_manifest::LocalManifest;
 use storirelay_core::manifest::ManifestLimits;
@@ -17,7 +17,8 @@ use storirelay_core::recursive_copy::{
     TreeTarget, execute_tree_journaled, execute_tree_journaled_with_session,
 };
 use storirelay_core::staging_recovery::{
-    BoundLeaseError, RecoveryError, SessionState, acquire_bound_staging_lease, inventory,
+    BoundLeaseError, RecoveryError, RemnantInspectionError, RemnantObservation, SessionState,
+    acquire_bound_staging_lease, inventory,
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -568,4 +569,186 @@ fn journaled_execution_rejects_guard_for_another_session_before_mutation() {
     assert_eq!(journal.root_evidence().unwrap(), None);
     assert_eq!(journal.session_marker().unwrap(), None);
     assert!(!fixture.target.join("copy").exists());
+}
+
+#[test]
+fn bound_remnant_scan_observes_absence_and_unknown_names_without_mutation() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("file"), b"abc").unwrap();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let before = journal.checkpoints().unwrap();
+    let bindings = journal.stage_bindings().unwrap();
+    drop(session);
+    remnant(&path, REMNANT, b"unassociated");
+    let guard = acquire_bound_staging_lease(&journal, &parent(&path), &path).unwrap();
+    let cancel = AtomicBool::new(false);
+    let report = guard.inspect_remnants(&journal, 2, &cancel).unwrap();
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].index, 0);
+    assert_eq!(report.entries[0].checkpoint, CheckpointState::LocalVerified);
+    assert_eq!(
+        report.entries[0].observation,
+        RemnantObservation::NotObserved
+    );
+    assert_eq!(report.unassociated_entries, 1);
+    assert_eq!(
+        guard.inspect_remnants(&journal, 1, &cancel),
+        Err(RemnantInspectionError::LimitExceeded)
+    );
+    assert_eq!(
+        guard.inspect_remnants(&journal, 0, &cancel),
+        Err(RemnantInspectionError::InvalidLimit)
+    );
+    assert_eq!(
+        guard.inspect_remnants(&journal, 2, &AtomicBool::new(true)),
+        Err(RemnantInspectionError::Cancelled)
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+    assert_eq!(fs::read(path.join(REMNANT)).unwrap(), b"unassociated");
+    assert_eq!(fs::read(fixture.target.join("copy/file")).unwrap(), b"abc");
+}
+
+#[test]
+fn bound_remnant_scan_distinguishes_same_identity_and_replacement() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("file"), b"abc").unwrap();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let bindings = journal.stage_bindings().unwrap();
+    let name = bindings[0].stage.name().unwrap();
+    let stage = path.join(name);
+    drop(session);
+    // Simulate a historical inode still present at the recorded private name.
+    // This does not imply the verified checkpoint can be undone or adopted.
+    fs::rename(fixture.target.join("copy/file"), &stage).unwrap();
+    let guard = acquire_bound_staging_lease(&journal, &parent(&path), &path).unwrap();
+    let cancel = AtomicBool::new(false);
+    let report = guard.inspect_remnants(&journal, 2, &cancel).unwrap();
+    assert_eq!(
+        report.entries[0].observation,
+        RemnantObservation::IdentityMatch { bytes: 3 }
+    );
+    assert_eq!(report.entries[0].checkpoint, CheckpointState::LocalVerified);
+    fs::rename(&stage, path.join("original-stage")).unwrap();
+    remnant(&path, name, b"abc");
+    let report = guard.inspect_remnants(&journal, 3, &cancel).unwrap();
+    assert_eq!(
+        report.entries[0].observation,
+        RemnantObservation::IdentityMismatch
+    );
+    assert_eq!(report.unassociated_entries, 1);
+    fs::remove_file(&stage).unwrap();
+    mkdir_private(&stage);
+    let report = guard.inspect_remnants(&journal, 3, &cancel).unwrap();
+    assert_eq!(
+        report.entries[0].observation,
+        RemnantObservation::Unclassified
+    );
+    assert!(stage.is_dir());
+    assert_eq!(fs::read(path.join("original-stage")).unwrap(), b"abc");
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+}
+
+#[test]
+fn bound_remnant_scan_preserves_started_checkpoint_and_partial_size() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("file"), b"abc").unwrap();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let bindings = journal.stage_bindings().unwrap();
+    let name = bindings[0].stage.name().unwrap();
+    let stage = path.join(name);
+    drop(session);
+    drop(journal);
+    // Construct an interrupted-state fixture with the real recorded identity.
+    let db_path = fixture.root.join("job.sqlite");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute("UPDATE entry SET state=1,digest=NULL WHERE ordinal=0", [])
+        .unwrap();
+    drop(db);
+    fs::rename(fixture.target.join("copy/file"), &stage).unwrap();
+    fs::write(&stage, b"a").unwrap();
+    let journal = Journal::open(&db_path).unwrap();
+    let guard = acquire_bound_staging_lease(&journal, &parent(&path), &path).unwrap();
+    let report = guard
+        .inspect_remnants(&journal, 2, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(report.entries[0].checkpoint, CheckpointState::Started);
+    assert_eq!(
+        report.entries[0].observation,
+        RemnantObservation::IdentityMatch { bytes: 1 }
+    );
+    assert_eq!(
+        journal.checkpoints().unwrap()[0].state,
+        CheckpointState::Started
+    );
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+    assert_eq!(fs::read(stage).unwrap(), b"a");
+}
+
+#[test]
+fn bound_remnant_scan_marks_reused_historical_names_ambiguous() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("a"), b"abc").unwrap();
+    fs::write(fixture.source.join("b"), b"abc").unwrap();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let bindings = journal.stage_bindings().unwrap();
+    let name = bindings[0].stage.name().unwrap();
+    drop(session);
+    drop(journal);
+    let db_path = fixture.root.join("job.sqlite");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute(
+        "UPDATE stage_binding SET stage_name=?1 WHERE ordinal=1",
+        [name],
+    )
+    .unwrap();
+    drop(db);
+    fs::rename(fixture.target.join("copy/a"), path.join(name)).unwrap();
+    let journal = Journal::open(&db_path).unwrap();
+    let guard = acquire_bound_staging_lease(&journal, &parent(&path), &path).unwrap();
+    let report = guard
+        .inspect_remnants(&journal, 2, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(report.entries.len(), 2);
+    assert!(
+        report
+            .entries
+            .iter()
+            .all(|entry| { entry.observation == RemnantObservation::Ambiguous })
+    );
+    assert_eq!(fs::read(path.join(name)).unwrap(), b"abc");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bound_remnant_scan_never_follows_link_to_original_stage() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("file"), b"abc").unwrap();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let bindings = journal.stage_bindings().unwrap();
+    let name = bindings[0].stage.name().unwrap();
+    drop(session);
+    let original = fixture.target.join("copy/file");
+    symlink(&original, path.join(name)).unwrap();
+    let guard = acquire_bound_staging_lease(&journal, &parent(&path), &path).unwrap();
+    let report = guard
+        .inspect_remnants(&journal, 2, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(
+        report.entries[0].observation,
+        RemnantObservation::Unclassified
+    );
+    assert_eq!(fs::read(original).unwrap(), b"abc");
+    assert!(fs::symlink_metadata(path.join(name)).unwrap().is_symlink());
 }
