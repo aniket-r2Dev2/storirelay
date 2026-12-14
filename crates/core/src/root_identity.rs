@@ -62,10 +62,7 @@ pub fn directory_evidence(handle: &File) -> Result<[u8; 17], RootError> {
 
 /// Observe a published regular file through its already-open read handle.
 /// Require single-link identity and the same volume as the authorized parent.
-pub(crate) fn published_file_evidence(
-    parent: &File,
-    file: &File,
-) -> Result<[u8; 17], RootError> {
+pub(crate) fn published_file_evidence(parent: &File, file: &File) -> Result<[u8; 17], RootError> {
     let mut id = directory_evidence(parent)?;
     #[cfg(unix)]
     let (volume, index) = {
