@@ -9,6 +9,8 @@ use crate::local_copy::{
 };
 use crate::local_manifest::LocalManifest;
 use crate::manifest::{Manifest, ManifestKind};
+#[cfg(any(target_os = "macos", windows))]
+use crate::private_staging::{PrivateStaging, StagingError};
 use crate::provider::{ObjectKey, OpaqueId, ProviderInstanceId};
 use crate::provider_io::{DestinationName, ProviderError};
 use crate::published::PublishedReceipt;
@@ -42,6 +44,8 @@ pub enum TreeFailure {
     Copy(CopyFailure),
     Plan(PlanError),
     Journal(JournalError),
+    #[cfg(any(target_os = "macos", windows))]
+    Session(StagingError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +184,16 @@ pub fn execute_tree(
     local: &LocalManifest,
     cancel: &AtomicBool,
 ) -> Result<TreeReport, TreeStartError> {
-    execute_tree_inner(source, target, folder, local, cancel, None)
+    execute_tree_inner(
+        source,
+        target,
+        folder,
+        local,
+        cancel,
+        None,
+        #[cfg(any(target_os = "macos", windows))]
+        None,
+    )
 }
 
 /// Fresh execution only. Caller must hold exclusive job ownership, secure the
@@ -195,7 +208,40 @@ pub fn execute_tree_journaled(
     cancel: &AtomicBool,
     journal: &mut Journal,
 ) -> Result<TreeReport, TreeStartError> {
-    execute_tree_inner(source, target, folder, local, cancel, Some(journal))
+    execute_tree_inner(
+        source,
+        target,
+        folder,
+        local,
+        cancel,
+        Some(journal),
+        #[cfg(any(target_os = "macos", windows))]
+        None,
+    )
+}
+
+/// Fresh journaled execution retaining the live private staging guard.
+/// Unlike the raw-handle route, this binds the held marker before root
+/// creation. The marker remains historical evidence, not authorization.
+#[cfg(any(target_os = "macos", windows))]
+pub fn execute_tree_journaled_with_session(
+    source: &LocalSource,
+    target: &TreeTarget<'_>,
+    folder: &DestinationName,
+    local: &LocalManifest,
+    cancel: &AtomicBool,
+    journal: &mut Journal,
+    session: &PrivateStaging,
+) -> Result<TreeReport, TreeStartError> {
+    execute_tree_inner(
+        source,
+        target,
+        folder,
+        local,
+        cancel,
+        Some(journal),
+        Some(session),
+    )
 }
 
 fn execute_tree_inner(
@@ -205,6 +251,7 @@ fn execute_tree_inner(
     local: &LocalManifest,
     cancel: &AtomicBool,
     mut journal: Option<&mut Journal>,
+    #[cfg(any(target_os = "macos", windows))] session: Option<&PrivateStaging>,
 ) -> Result<TreeReport, TreeStartError> {
     check_roots(source, target, local).map_err(TreeStartError::Target)?;
     let manifest = local.manifest();
@@ -227,9 +274,18 @@ fn execute_tree_inner(
     }
     let roots = check_roots(source, target, local).map_err(TreeStartError::Target)?;
     if let Some(journal) = journal.as_deref_mut() {
-        journal
-            .begin_bound_root(roots)
-            .map_err(|e| TreeStartError::Target(TreeFailure::Journal(e)))?;
+        #[cfg(any(target_os = "macos", windows))]
+        let marker = session
+            .map(|session| session.marker_for(target.staging))
+            .transpose()
+            .map_err(|e| TreeStartError::Target(TreeFailure::Session(e)))?;
+        #[cfg(target_os = "linux")]
+        let marker = None;
+        match marker {
+            Some(marker) => journal.begin_bound_root_with_marker(roots, Some(marker)),
+            None => journal.begin_bound_root(roots),
+        }
+        .map_err(|e| TreeStartError::Target(TreeFailure::Journal(e)))?;
     }
     let root = target
         .parent
