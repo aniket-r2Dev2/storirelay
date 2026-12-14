@@ -10,7 +10,11 @@ use storirelay_core::local_copy::{CopyFailure, LocalSource};
 use storirelay_core::local_manifest::LocalManifest;
 use storirelay_core::manifest::ManifestLimits;
 use storirelay_core::provider::{OpaqueId, ProviderInstanceId};
-use storirelay_core::provider_io::{CommitEvidence, DestinationName};
+use storirelay_core::provider_io::{CommitEvidence, DestinationName, ProviderError};
+use storirelay_core::published::PublicationError;
+use storirelay_core::receipt_reconciliation::{
+    ReceiptInspectionError, ReceiptObservation, inspect_published_receipt,
+};
 use storirelay_core::recovery_roots::{
     AuthorizedRoot, RecoveryRootError, RecoveryRoots, inspect_recovery_roots,
     inspect_reviewed_recovery_roots,
@@ -1017,5 +1021,150 @@ fn recovery_review_rejects_added_entries_and_changed_kind() {
     assert_eq!(
         inspect_reviewed(&fixture, &journal, &fixture.manifest()),
         Err(RecoveryRootError::MappingMismatch)
+    );
+}
+
+fn inspect_receipt(
+    fixture: &Fixture,
+    journal: &Journal,
+    index: usize,
+    budget: u64,
+    cancelled: bool,
+) -> Result<ReceiptObservation, ReceiptInspectionError> {
+    let source = open_directory(&fixture.source);
+    let parent = open_directory(&fixture.target);
+    #[cfg(any(target_os = "macos", windows))]
+    let staging = open_directory(&fixture.staging);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &parent,
+            path: &fixture.target,
+        },
+        #[cfg(target_os = "linux")]
+        staging: None,
+        #[cfg(any(target_os = "macos", windows))]
+        staging: Some(AuthorizedRoot {
+            handle: &staging,
+            path: &fixture.staging,
+        }),
+    };
+    inspect_published_receipt(
+        journal,
+        &DestinationName::new("copy").unwrap(),
+        &roots,
+        &fixture.manifest_in("receipt-review"),
+        index,
+        budget,
+        &AtomicBool::new(cancelled),
+    )
+}
+
+#[test]
+fn receipt_inspection_matches_reopened_record_without_mutating_it() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let before = journal.checkpoints().unwrap();
+    let stages = journal.stage_bindings().unwrap();
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 0, 3, false),
+        Ok(ReceiptObservation::Match)
+    );
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 0, 2, false),
+        Err(ReceiptInspectionError::BudgetExceeded)
+    );
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 0, 3, true),
+        Err(ReceiptInspectionError::Cancelled)
+    );
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 1, 3, false),
+        Err(ReceiptInspectionError::InvalidEntry)
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.stage_bindings().unwrap(), stages);
+    assert_eq!(fs::read(fixture.target.join("copy/file")).unwrap(), b"abc");
+}
+
+#[test]
+fn receipt_inspection_rejects_same_size_corruption_and_size_change() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let path = fixture.target.join("copy/file");
+    fs::write(&path, b"xyz").unwrap();
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 0, 3, false),
+        Err(ReceiptInspectionError::Content(
+            PublicationError::ChecksumMismatch
+        ))
+    );
+    fs::write(&path, b"ab").unwrap();
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 0, 3, false),
+        Err(ReceiptInspectionError::Content(
+            PublicationError::SizeMismatch
+        ))
+    );
+    assert_eq!(fs::read(path).unwrap(), b"ab");
+}
+
+#[test]
+fn receipt_inspection_rejects_missing_and_identical_content_replacement() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let path = fixture.target.join("copy/file");
+    let original = fixture.target.join("copy/original");
+    fs::rename(&path, &original).unwrap();
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 0, 3, false),
+        Err(ReceiptInspectionError::Open(ProviderError::NotFound))
+    );
+    fs::write(&path, b"abc").unwrap();
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 0, 3, false),
+        Err(ReceiptInspectionError::IdentityMismatch)
+    );
+    assert_eq!(fs::read(path).unwrap(), b"abc");
+    assert_eq!(fs::read(original).unwrap(), b"abc");
+}
+
+#[test]
+fn receipt_inspection_checks_nested_parent_and_skips_directory_receipts() {
+    let fixture = Fixture::new();
+    mkdir(&fixture.source.join("nested")).unwrap();
+    fs::write(fixture.source.join("nested/file"), b"abc").unwrap();
+    let manifest = fixture.manifest();
+    let mut journal = Journal::create(
+        &fixture.root.join("nested.sqlite"),
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .unwrap()
+            .stopped,
+        None
+    );
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 0, 0, false),
+        Ok(ReceiptObservation::NotVerified)
+    );
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 1, 3, false),
+        Ok(ReceiptObservation::Match)
+    );
+    let nested = fixture.target.join("copy/nested");
+    fs::rename(&nested, fixture.target.join("copy/original")).unwrap();
+    mkdir(&nested).unwrap();
+    fs::write(nested.join("file"), b"abc").unwrap();
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 1, 3, false),
+        Err(ReceiptInspectionError::IdentityMismatch)
     );
 }

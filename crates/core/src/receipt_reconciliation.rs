@@ -105,9 +105,11 @@ pub fn inspect_published_receipt(
         return Err(Error::IdentityMismatch);
     }
     let path = RelativeFilePath::new(&[*name]).map_err(Error::Open)?;
-    let local = LocalSource::from_directory(parent.try_clone().map_err(|_| {
-        Error::Root(RootError::Unavailable)
-    })?)
+    let local = LocalSource::from_directory(
+        parent
+            .try_clone()
+            .map_err(|_| Error::Root(RootError::Unavailable))?,
+    )
     .map_err(Error::Open)?;
     let mut reader = local.open_checked(&path).map_err(Error::Open)?;
     if reader.published_identity(&parent).map_err(Error::Root)? != binding.stage.file() {

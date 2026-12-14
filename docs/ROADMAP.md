@@ -42,6 +42,7 @@ Versions are sequencing, not dates. Every milestone needs tests and review; unch
 - [x] Acquire and retain an existing cooperative staging lease for a matching created native-bound journal on macOS and Windows; reject uncertain/unbound roots, busy markers and invalid or substituted sessions without mutation.
 - [x] Capture point-in-time native identity and generated name evidence from live private stages on all three platforms; unnamed Linux stages explicitly have no name. No recovery authority.
 - [x] Persist per-file native stage and destination-parent evidence before streaming, reject mismatched or replaced associations, and require a recorded association before completing native-bound file checkpoints.
+- [x] Advisory single-entry published receipt inspection: compare historical stage and destination-parent identity, exact bytes and SHA-256 through checked native readers with cancellation and byte limits; skip nonverified entries.
 - [ ] Platform reauthorization and bookmark persistence across restart, assess native ID reuse and volume identity, durable session ownership, receipt-to-stage reconciliation and durable session marker binding, crash cleanup and Windows namespace durability review.
 
 ## 0.3 Google Drive to iCloud MVP
