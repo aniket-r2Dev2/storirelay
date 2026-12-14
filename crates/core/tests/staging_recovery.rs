@@ -717,3 +717,26 @@ fn bound_remnant_scan_marks_reused_historical_names_ambiguous() {
     }));
     assert_eq!(fs::read(path.join(name)).unwrap(), b"abc");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bound_remnant_scan_never_follows_link_to_original_stage() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("file"), b"abc").unwrap();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let bindings = journal.stage_bindings().unwrap();
+    let name = bindings[0].stage.name().unwrap();
+    drop(session);
+    let original = fixture.target.join("copy/file");
+    symlink(&original, path.join(name)).unwrap();
+    let guard = acquire_bound_staging_lease(&journal, &parent(&path), &path).unwrap();
+    let report = guard
+        .inspect_remnants(&journal, 2, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(report.entries[0].observation, RemnantObservation::Unclassified);
+    assert_eq!(fs::read(original).unwrap(), b"abc");
+    assert!(fs::symlink_metadata(path.join(name)).unwrap().is_symlink());
+}
