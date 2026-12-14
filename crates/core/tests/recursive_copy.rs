@@ -13,7 +13,8 @@ use storirelay_core::provider::{OpaqueId, ProviderInstanceId};
 use storirelay_core::provider_io::{CommitEvidence, DestinationName, ProviderError};
 use storirelay_core::published::PublicationError;
 use storirelay_core::receipt_reconciliation::{
-    ReceiptInspectionError, ReceiptObservation, inspect_published_receipt,
+    ReceiptAudit, ReceiptAuditError, ReceiptAuditLimits, ReceiptInspectionError, ReceiptObservation,
+    audit_published_receipts, inspect_published_receipt,
 };
 use storirelay_core::recovery_roots::{
     AuthorizedRoot, RecoveryRootError, RecoveryRoots, inspect_recovery_roots,
@@ -1167,4 +1168,147 @@ fn receipt_inspection_checks_nested_parent_and_skips_directory_receipts() {
         inspect_receipt(&fixture, &journal, 1, 3, false),
         Err(ReceiptInspectionError::IdentityMismatch)
     );
+}
+
+fn audit_receipts(
+    fixture: &Fixture,
+    journal: &Journal,
+    limits: ReceiptAuditLimits,
+    cancelled: bool,
+) -> Result<ReceiptAudit, ReceiptAuditError> {
+    let source = open_directory(&fixture.source);
+    let parent = open_directory(&fixture.target);
+    #[cfg(any(target_os = "macos", windows))]
+    let staging = open_directory(&fixture.staging);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &parent,
+            path: &fixture.target,
+        },
+        #[cfg(target_os = "linux")]
+        staging: None,
+        #[cfg(any(target_os = "macos", windows))]
+        staging: Some(AuthorizedRoot {
+            handle: &staging,
+            path: &fixture.staging,
+        }),
+    };
+    audit_published_receipts(
+        journal,
+        &DestinationName::new("copy").unwrap(),
+        &roots,
+        &fixture.manifest_in("audit-review"),
+        limits,
+        &AtomicBool::new(cancelled),
+    )
+}
+
+#[test]
+fn receipt_audit_checks_multiple_files_and_skips_directories() {
+    let fixture = Fixture::new();
+    mkdir(&fixture.source.join("nested")).unwrap();
+    fs::write(fixture.source.join("nested/file"), b"abc").unwrap();
+    fs::write(fixture.source.join("zero"), []).unwrap();
+    let manifest = fixture.manifest();
+    let path = fixture.root.join("audit.sqlite");
+    let mut journal = Journal::create(
+        &path,
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .unwrap()
+            .stopped,
+        None
+    );
+    drop(journal);
+    let journal = Journal::open(&path).unwrap();
+    let before = journal.checkpoints().unwrap();
+    let bindings = journal.stage_bindings().unwrap();
+    let limits = ReceiptAuditLimits {
+        max_entries: 3,
+        max_bytes: 3,
+    };
+    assert_eq!(
+        audit_receipts(&fixture, &journal, limits, false),
+        Ok(ReceiptAudit {
+            matched_files: 2,
+            matched_bytes: 3,
+            skipped_entries: 1,
+        })
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+    assert_eq!(
+        fs::read(fixture.target.join("copy/nested/file")).unwrap(),
+        b"abc"
+    );
+}
+
+#[test]
+fn receipt_audit_preflights_total_budget_and_reports_first_bad_index() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("a"), b"abc").unwrap();
+    fs::write(fixture.source.join("b"), b"def").unwrap();
+    let manifest = fixture.manifest();
+    let mut journal = Journal::create(
+        &fixture.root.join("audit.sqlite"),
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .unwrap()
+            .stopped,
+        None
+    );
+    let before = journal.checkpoints().unwrap();
+    let limits = ReceiptAuditLimits {
+        max_entries: 2,
+        max_bytes: 6,
+    };
+    fs::write(fixture.target.join("copy/b"), b"xyz").unwrap();
+    for limit in [
+        ReceiptAuditLimits {
+            max_entries: 1,
+            ..limits
+        },
+        ReceiptAuditLimits {
+            max_bytes: 5,
+            ..limits
+        },
+    ] {
+        assert_eq!(
+            audit_receipts(&fixture, &journal, limit, false),
+            Err(ReceiptAuditError {
+                index: None,
+                failure: ReceiptInspectionError::BudgetExceeded,
+            })
+        );
+    }
+    assert_eq!(
+        audit_receipts(&fixture, &journal, limits, true),
+        Err(ReceiptAuditError {
+            index: None,
+            failure: ReceiptInspectionError::Cancelled,
+        })
+    );
+    assert_eq!(
+        audit_receipts(&fixture, &journal, limits, false),
+        Err(ReceiptAuditError {
+            index: Some(1),
+            failure: ReceiptInspectionError::Content(PublicationError::ChecksumMismatch),
+        })
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(fs::read(fixture.target.join("copy/b")).unwrap(), b"xyz");
 }
