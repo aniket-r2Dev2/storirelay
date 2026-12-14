@@ -286,6 +286,8 @@ fn execute_tree_inner(
                         expected_bytes: bytes,
                         expected_sha256: None,
                     };
+                    let batch =
+                        CopyBatch::new(vec![item.clone()], bytes).map_err(TreeFailure::Plan)?;
                     if let Some(journal) = journal.as_deref_mut() {
                         let handle = parent.try_clone_handle().map_err(TreeFailure::Directory)?;
                         let parent_id = directory_evidence(&handle).map_err(TreeFailure::Root)?;
@@ -300,7 +302,6 @@ fn execute_tree_inner(
                         .map(Completion::File)
                         .map_err(TreeFailure::Copy);
                     }
-                    let batch = CopyBatch::new(vec![item], bytes).map_err(TreeFailure::Plan)?;
                     let mut result =
                         execute_batch(source, &destination, &parent_key, &batch, cancel);
                     if let Some(stopped) = result.stopped {
