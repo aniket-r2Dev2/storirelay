@@ -589,11 +589,11 @@ impl Journal {
     /// Historical marker identity, not proof of continuity or lease ownership.
     /// None means that execution did not bind a live private session guard.
     pub fn session_marker(&self) -> Result<Option<[u8; 17]>, JournalError> {
-        let bytes: Option<Vec<u8>> = self.db.query_row(
-            "SELECT session_marker FROM job WHERE id=1",
-            [],
-            |row| row.get(0),
-        )?;
+        let bytes: Option<Vec<u8>> =
+            self.db
+                .query_row("SELECT session_marker FROM job WHERE id=1", [], |row| {
+                    row.get(0)
+                })?;
         let Some(bytes) = bytes else {
             return Ok(None);
         };
