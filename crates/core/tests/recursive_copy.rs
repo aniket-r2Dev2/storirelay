@@ -1514,7 +1514,10 @@ fn interrupted_report_bounds_empty_receipts_and_continues_after_file_failure() {
     .unwrap();
     assert_eq!(deferred.attempted_receipts, 0);
     assert_eq!(deferred.reserved_read_bytes, 0);
-    assert_eq!(deferred.entries[1].published, PublishedObservation::Deferred);
+    assert_eq!(
+        deferred.entries[1].published,
+        PublishedObservation::Deferred
+    );
     assert_eq!(journal.checkpoints().unwrap(), before);
     assert_eq!(fs::read(fixture.target.join("copy/c")).unwrap(), b"xyz");
 }
