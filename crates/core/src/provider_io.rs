@@ -193,10 +193,46 @@ pub enum CommitEvidence {
     RemoteConfirmed,
 }
 
+/// Point-in-time native identity of a live private stage, not a receipt.
+/// No absolute paths are stored. The optional generated name is sensitive
+/// local metadata. An unnamed Linux inode has no recoverable staging name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeStageEvidence {
+    pub(crate) directory: [u8; 17],
+    pub(crate) file: [u8; 17],
+    pub(crate) name: Option<String>,
+}
+
+impl NativeStageEvidence {
+    pub fn directory(&self) -> [u8; 17] {
+        self.directory
+    }
+
+    pub fn file(&self) -> [u8; 17] {
+        self.file
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+impl fmt::Debug for NativeStageEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NativeStageEvidence([redacted])")
+    }
+}
+
 /// Implementations must stage privately, never overwrite, and clean up
 /// uncommitted data on abort/drop where possible. Commit must verify any
 /// provider-specific evidence; it must not imply post-publication hash verification.
 pub trait StagedWrite: Write + Send {
+    /// Optional native stage evidence. Remote and synthetic adapters do not
+    /// provide it by default. It does not prove durable identity or content.
+    fn native_stage_evidence(&self) -> Result<NativeStageEvidence, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
     /// Open a fresh read of the actual flushed private stage, starting at byte zero.
     /// Never return cached source bytes or a digest in place of staged bytes.
     /// The stage must remain unchanged from readback through exclusive publication.

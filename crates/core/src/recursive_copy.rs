@@ -4,7 +4,8 @@
 use crate::directory::{DirectoryError, DirectoryParent};
 use crate::journal::{Journal, JournalError, NativeRoots};
 use crate::local_copy::{
-    CopyBatch, CopyFailure, CopyItem, LocalDestination, LocalSource, PlanError, execute_batch,
+    CopyBatch, CopyFailure, CopyItem, LocalDestination, LocalSource, PlanError, copy_one,
+    execute_batch,
 };
 use crate::local_manifest::LocalManifest;
 use crate::manifest::{Manifest, ManifestKind};
@@ -279,16 +280,28 @@ fn execute_tree_inner(
                 ManifestKind::File { bytes } => {
                     let parent_key = key(target, *parent_index);
                     let destination = adapter(target, parent, parent_key.clone())?;
-                    let batch = CopyBatch::new(
-                        vec![CopyItem {
-                            source: entry.path.clone(),
-                            destination: name,
-                            expected_bytes: bytes,
-                            expected_sha256: None,
-                        }],
-                        bytes,
-                    )
-                    .map_err(TreeFailure::Plan)?;
+                    let item = CopyItem {
+                        source: entry.path.clone(),
+                        destination: name,
+                        expected_bytes: bytes,
+                        expected_sha256: None,
+                    };
+                    let batch =
+                        CopyBatch::new(vec![item.clone()], bytes).map_err(TreeFailure::Plan)?;
+                    if let Some(journal) = journal.as_deref_mut() {
+                        let handle = parent.try_clone_handle().map_err(TreeFailure::Directory)?;
+                        let parent_id = directory_evidence(&handle).map_err(TreeFailure::Root)?;
+                        return copy_one(
+                            source,
+                            &destination,
+                            &parent_key,
+                            &item,
+                            cancel,
+                            Some((journal, index, parent_id)),
+                        )
+                        .map(Completion::File)
+                        .map_err(TreeFailure::Copy);
+                    }
                     let mut result =
                         execute_batch(source, &destination, &parent_key, &batch, cancel);
                     if let Some(stopped) = result.stopped {

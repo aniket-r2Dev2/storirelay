@@ -225,6 +225,13 @@ impl Write for MacStage {
 }
 
 impl StagedWrite for MacStage {
+    fn native_stage_evidence(
+        &self,
+    ) -> Result<crate::provider_io::NativeStageEvidence, ProviderError> {
+        self.check_identity()?;
+        crate::root_identity::stage_evidence(&self.staging, &self.file, Some(&self.temporary))
+    }
+
     fn open_verification_read(&mut self) -> Result<Box<dyn Read + Send + '_>, ProviderError> {
         self.check_identity()?;
         self.file

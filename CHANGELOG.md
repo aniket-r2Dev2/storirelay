@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Capture native live-stage identity evidence and persist immutable per-entry stage associations before streaming in journaled recursive execution; distinguish unnamed Linux stages from named private stages. No recovery mutation.
 - Hold an existing cooperative staging lease for a matching native-bound journal on macOS and Windows without authorizing recovery mutations.
 - Compare freshly reviewed local metadata mappings against journal records without relying on snapshot IDs or authorizing recovery.
 - Add advisory read-only recovery root inspection with fresh handle checks, handle-relative child lookup, exact folder matching and conservative refusal of missing, substituted or uncertain roots.

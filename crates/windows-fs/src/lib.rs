@@ -217,6 +217,17 @@ pub fn validate_private_stage(file: &File) -> io::Result<()> {
     privacy::validate(file)
 }
 
+/// Return identity of an opened private non-reparse, single-link stage.
+/// This is advisory native metadata, not durable file identity.
+pub fn private_stage_identity(file: &File) -> io::Result<(u32, u64)> {
+    validate_private_stage(file)?;
+    let value = checked_info(file, false)?;
+    Ok((
+        value.dwVolumeSerialNumber,
+        (u64::from(value.nFileIndexHigh) << 32) | u64::from(value.nFileIndexLow),
+    ))
+}
+
 /// Check the staging identity and its private DACL, not ambient paths.
 pub fn validate_destination(root: &File, staging: &File) -> io::Result<()> {
     let root = checked_info(root, true)?;

@@ -532,6 +532,25 @@ fn journaled_tree_records_root_and_verified_entries() {
         evidence.roots.staging,
         Some(directory_evidence(&open_directory(&fixture.staging)).unwrap())
     );
+    let bindings = journal.stage_bindings().unwrap();
+    assert_eq!(bindings.len(), 1);
+    let binding = &bindings[0];
+    assert_eq!(binding.index, 1);
+    assert_eq!(
+        binding.destination_parent,
+        directory_evidence(&open_directory(&fixture.target.join("copy/a"))).unwrap()
+    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(binding.stage.directory(), binding.destination_parent);
+        assert_eq!(binding.stage.name(), None);
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        assert_eq!(Some(binding.stage.directory()), evidence.roots.staging);
+        assert!(binding.stage.name().unwrap().starts_with(".storirelay-"));
+        assert!(!fixture.staging.join(binding.stage.name().unwrap()).exists());
+    }
     let rows = journal.checkpoints().unwrap();
     assert_eq!(rows[0].state, CheckpointState::DirectoryRecorded);
     assert_eq!(rows[1].state, CheckpointState::LocalVerified);
