@@ -40,8 +40,9 @@ Versions are sequencing, not dates. Every milestone needs tests and review; unch
 - [x] Advisory read-only recovery root inspection using newly authorized handles, journal folder spelling and recorded native IDs; reject unbound or uncertain creation, missing/replaced child and root mismatch; native handle-relative child lookup rejects links/reparses and cross-volume children.
 - [x] Advisory reviewed local manifest comparison across discovery snapshots; compare relative paths, entry kinds and lengths, reject unsupported revisions and mismatched pinned source roots without trusting snapshot IDs.
 - [x] Acquire and retain an existing cooperative staging lease for a matching created native-bound journal on macOS and Windows; reject uncertain/unbound roots, busy markers and invalid or substituted sessions without mutation.
-- [x] Capture point-in-time native identity and generated name evidence from live private stages on all three platforms; unnamed Linux stages explicitly have no name. No persistence or recovery authority.
-- [ ] Platform reauthorization and bookmark persistence across restart, assess native ID reuse and volume identity, durable session ownership, individual stage binding, receipt-to-stage reconciliation, crash cleanup and Windows namespace durability review.
+- [x] Capture point-in-time native identity and generated name evidence from live private stages on all three platforms; unnamed Linux stages explicitly have no name. No recovery authority.
+- [x] Persist per-file native stage and destination-parent evidence before streaming, reject mismatched or replaced associations, and require a recorded association before completing native-bound file checkpoints.
+- [ ] Platform reauthorization and bookmark persistence across restart, assess native ID reuse and volume identity, durable session ownership, receipt-to-stage reconciliation and durable session marker binding, crash cleanup and Windows namespace durability review.
 
 ## 0.3 Google Drive to iCloud MVP
 - [ ] BYO OAuth desktop client, PKCE, Keychain, revocation and scoped access.
