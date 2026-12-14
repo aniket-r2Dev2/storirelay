@@ -4,7 +4,7 @@
 //! changes and coordinate session ownership. No automatic retry or cleanup.
 
 use crate::manifest::{MAX_MANIFEST_ENTRIES, Manifest, ManifestKind};
-use crate::provider_io::DestinationName;
+use crate::provider_io::{DestinationName, NativeStageEvidence};
 use crate::transfer::Sha256Digest;
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use crate::{provider_io::CommitEvidence, transfer::TransferReceipt};
@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const APPLICATION_ID: i32 = 0x5354524c;
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalError {
@@ -140,6 +140,51 @@ impl NativeRoots {
     }
 }
 
+/// Historical association of one started file entry with its live stage.
+/// It does not assert that the stage still exists or has matching content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageBinding {
+    pub index: usize,
+    pub destination_parent: [u8; 17],
+    pub stage: NativeStageEvidence,
+}
+
+fn valid_stage_name(name: &str) -> bool {
+    let Some((pid, counter)) = name
+        .strip_prefix(".storirelay-")
+        .and_then(|suffix| suffix.split_once('-'))
+    else {
+        return false;
+    };
+    pid.parse::<u32>()
+        .is_ok_and(|p| p > 0 && p.to_string() == pid)
+        && counter.len() == 16
+        && counter
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_stage_binding(root: RootEvidence, binding: &StageBinding) -> bool {
+    let parent = binding.destination_parent;
+    let stage = &binding.stage;
+    let platform = root.roots.source[0];
+    root.created.is_some()
+        && root.roots.valid_created(parent)
+        && valid_identity(&stage.directory, platform)
+        && valid_identity(&stage.file, platform)
+        && stage.file[1..9] == parent[1..9]
+        && stage.directory[1..9] == parent[1..9]
+        && stage.file != stage.directory
+        && stage.file != parent
+        && stage.file != root.roots.source
+        && stage.file != root.roots.destination_parent
+        && root.created != Some(stage.file)
+        && match root.roots.staging {
+            None => stage.directory == parent && stage.name.is_none(),
+            Some(id) => stage.directory == id && stage.name().is_some_and(valid_stage_name),
+        }
+}
+
 pub struct Journal {
     db: Connection,
 }
@@ -172,6 +217,13 @@ CREATE TABLE entry (
     CHECK((state = 2 AND kind = 0) OR (state = 3 AND kind = 1) OR state IN (0,1,4)),
     CHECK((state = 3 AND digest IS NOT NULL AND length(digest) = 32) OR
           (state <> 3 AND digest IS NULL))
+) STRICT;
+CREATE TABLE stage_binding (
+    ordinal INTEGER PRIMARY KEY REFERENCES entry(ordinal),
+    destination_parent BLOB NOT NULL CHECK(length(destination_parent) = 17),
+    stage_directory BLOB NOT NULL CHECK(length(stage_directory) = 17),
+    stage_file BLOB NOT NULL CHECK(length(stage_file) = 17),
+    stage_name TEXT
 ) STRICT;
 ";
 
@@ -278,6 +330,7 @@ impl Journal {
         journal.root_checkpoint()?;
         journal.root_evidence()?;
         journal.checkpoints()?;
+        journal.stage_bindings()?;
         Ok(journal)
     }
 
@@ -560,6 +613,89 @@ impl Journal {
         Ok(())
     }
 
+    /// Record exactly one live stage after entry intent and before byte writes.
+    /// A failure or crash before this transaction may leave unbound remnants.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn record_stage(
+        &mut self,
+        index: usize,
+        destination_parent: [u8; 17],
+        stage: NativeStageEvidence,
+    ) -> Result<(), JournalError> {
+        let ordinal = i64::try_from(index).map_err(|_| JournalError::InvalidTransition)?;
+        let root = self.root_evidence()?.ok_or(JournalError::InvalidTransition)?;
+        let binding = StageBinding {
+            index,
+            destination_parent,
+            stage,
+        };
+        if !valid_stage_binding(root, &binding) {
+            return Err(JournalError::InvalidRecord);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "INSERT INTO stage_binding(ordinal,destination_parent,stage_directory,stage_file,stage_name) SELECT ordinal,?2,?3,?4,?5 FROM entry WHERE ordinal=?1 AND kind=1 AND state=1 ON CONFLICT(ordinal) DO NOTHING",
+            params![
+                ordinal,
+                destination_parent.as_slice(),
+                binding.stage.directory.as_slice(),
+                binding.stage.file.as_slice(),
+                binding.stage.name(),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(JournalError::InvalidTransition);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read historical stage associations. Absence does not prove that no
+    /// stage was created; presence does not prove that a stage still exists.
+    pub fn stage_bindings(&self) -> Result<Vec<StageBinding>, JournalError> {
+        let root = self.root_evidence()?;
+        let mut stmt = self.db.prepare("SELECT s.ordinal,s.destination_parent,s.stage_directory,s.stage_file,s.stage_name,e.kind,e.state FROM stage_binding s LEFT JOIN entry e ON e.ordinal=s.ordinal ORDER BY s.ordinal LIMIT 10001")?;
+        let mut rows = stmt.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let index = usize::try_from(row.get::<_, i64>(0)?)
+                .map_err(|_| JournalError::InvalidRecord)?;
+            let read_id = |column| -> Result<[u8; 17], JournalError> {
+                row.get::<_, Vec<u8>>(column)?
+                    .try_into()
+                    .map_err(|_| JournalError::InvalidRecord)
+            };
+            let binding = StageBinding {
+                index,
+                destination_parent: read_id(1)?,
+                stage: NativeStageEvidence {
+                    directory: read_id(2)?,
+                    file: read_id(3)?,
+                    name: row.get(4)?,
+                },
+            };
+            if index >= MAX_MANIFEST_ENTRIES
+                || row.get::<_, Option<i64>>(5)? != Some(1)
+                || !matches!(row.get::<_, Option<i64>>(6)?, Some(1 | 3 | 4))
+                || !root.is_some_and(|root| valid_stage_binding(root, &binding))
+            {
+                return Err(JournalError::InvalidRecord);
+            }
+            result.push(binding);
+        }
+        let missing: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entry WHERE state=3 AND EXISTS(SELECT 1 FROM job WHERE native_roots IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM stage_binding WHERE ordinal=entry.ordinal))",
+            [],
+            |row| row.get(0),
+        )?;
+        if missing {
+            return Err(JournalError::InvalidRecord);
+        }
+        Ok(result)
+    }
+
     /// Persist intent before an external mutation. Sequential prefix only.
     /// A second writer cannot begin the same or a later entry.
     pub fn begin(&mut self, index: usize) -> Result<(), JournalError> {
@@ -587,7 +723,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx.execute("UPDATE entry SET state=?2,digest=?5 WHERE ordinal=?1 AND state=1 AND kind=?3 AND expected_bytes IS ?4", params![index,state,kind,bytes,digest])?;
+        let changed = tx.execute("UPDATE entry SET state=?2,digest=?5 WHERE ordinal=?1 AND state=1 AND kind=?3 AND expected_bytes IS ?4 AND (?2<>3 OR NOT EXISTS(SELECT 1 FROM job WHERE native_roots IS NOT NULL) OR EXISTS(SELECT 1 FROM stage_binding WHERE ordinal=?1))", params![index,state,kind,bytes,digest])?;
         if changed != 1 {
             return Err(JournalError::InvalidTransition);
         }
