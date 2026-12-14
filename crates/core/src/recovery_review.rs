@@ -68,7 +68,8 @@ pub fn assess_recovery_review(report: &InterruptedReport) -> Result<RecoveryRevi
         let checkpoint = row.checkpoint;
         if checkpoint.index != index
             || (blocked && checkpoint.state != CheckpointState::Pending)
-            || (checkpoint.checksum.is_some() != (checkpoint.state == CheckpointState::LocalVerified))
+            || (checkpoint.checksum.is_some()
+                != (checkpoint.state == CheckpointState::LocalVerified))
         {
             return Err(Invalid);
         }
@@ -222,7 +223,11 @@ mod tests {
         let file = ManifestKind::File { bytes: 3 };
         let input = report(
             vec![
-                row(0, CheckpointState::DirectoryRecorded, ManifestKind::Directory),
+                row(
+                    0,
+                    CheckpointState::DirectoryRecorded,
+                    ManifestKind::Directory,
+                ),
                 row(1, CheckpointState::LocalVerified, file),
                 row(2, CheckpointState::Started, file),
                 row(3, CheckpointState::Pending, file),
