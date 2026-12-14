@@ -13,7 +13,9 @@ use storirelay_core::manifest::ManifestLimits;
 use storirelay_core::private_staging::{PrivateStaging, provision};
 use storirelay_core::provider::{OpaqueId, ProviderInstanceId};
 use storirelay_core::provider_io::DestinationName;
-use storirelay_core::recursive_copy::{TreeTarget, execute_tree_journaled};
+use storirelay_core::recursive_copy::{
+    TreeTarget, execute_tree_journaled, execute_tree_journaled_with_session,
+};
 use storirelay_core::staging_recovery::{
     BoundLeaseError, RecoveryError, SessionState, acquire_bound_staging_lease, inventory,
 };
@@ -158,13 +160,14 @@ impl Fixture {
         if conflict {
             mkdir_private(&self.target.join("copy"));
         }
-        let result = execute_tree_journaled(
+        let result = execute_tree_journaled_with_session(
             &source,
             &target,
             &folder,
             &manifest,
             &AtomicBool::new(false),
             &mut journal,
+            session,
         );
         if conflict {
             assert!(result.is_err());
@@ -367,6 +370,7 @@ fn journal_bound_lease_excludes_cooperative_inspectors_until_drop() {
     let journal = fixture.journal(&session, false);
     let before = journal.checkpoints().unwrap();
     let roots = journal.root_evidence().unwrap();
+    let marker = journal.session_marker().unwrap().unwrap();
     let directory = parent(&path);
     remnant(&path, REMNANT, b"partial");
     assert!(matches!(
@@ -390,6 +394,7 @@ fn journal_bound_lease_excludes_cooperative_inspectors_until_drop() {
     );
     assert_eq!(journal.checkpoints().unwrap(), before);
     assert_eq!(journal.root_evidence().unwrap(), roots);
+    assert_eq!(journal.session_marker().unwrap(), Some(marker));
     assert_eq!(fs::read(path.join(REMNANT)).unwrap(), b"partial");
     assert_eq!(fs::metadata(path.join(LEASE)).unwrap().len(), 0);
 }
@@ -456,4 +461,103 @@ fn journal_bound_lease_never_certifies_uncertain_or_unbound_roots() {
         fixture.scan(20).unwrap().sessions[0].state,
         SessionState::Candidate
     );
+}
+
+#[test]
+fn journal_bound_lease_rejects_replaced_empty_marker() {
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let marker = journal.session_marker().unwrap().unwrap();
+    let before = journal.checkpoints().unwrap();
+    drop(session);
+    // Keep the old inode alive, preventing identity reuse in this test.
+    fs::rename(path.join(LEASE), path.join("original-marker")).unwrap();
+    remnant(&path, LEASE, b"");
+    assert!(matches!(
+        acquire_bound_staging_lease(&journal, &parent(&path), &path),
+        Err(BoundLeaseError::IdentityMismatch)
+    ));
+    assert_eq!(journal.session_marker().unwrap(), Some(marker));
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(fs::metadata(path.join(LEASE)).unwrap().len(), 0);
+    assert_eq!(fs::metadata(path.join("original-marker")).unwrap().len(), 0);
+}
+
+#[test]
+fn raw_handle_journal_cannot_acquire_marker_bound_lease() {
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let manifest = fixture.manifest();
+    let folder = DestinationName::new("copy").unwrap();
+    let mut journal =
+        Journal::create(&fixture.root.join("raw.sqlite"), manifest.manifest(), &folder).unwrap();
+    let source = LocalSource::from_directory(open_directory(&fixture.source)).unwrap();
+    let destination = parent(&fixture.target);
+    let staging = session.try_clone_handle().unwrap();
+    let target = TreeTarget {
+        parent: &destination,
+        parent_path: &fixture.target,
+        instance: ProviderInstanceId(OpaqueId::new("destination").unwrap()),
+        staging: &staging,
+        staging_path: &path,
+    };
+    assert_eq!(
+        execute_tree_journaled(
+            &source,
+            &target,
+            &folder,
+            &manifest,
+            &AtomicBool::new(false),
+            &mut journal,
+        )
+        .unwrap()
+        .stopped,
+        None
+    );
+    drop(staging);
+    drop(session);
+    assert_eq!(journal.session_marker().unwrap(), None);
+    assert!(matches!(
+        acquire_bound_staging_lease(&journal, &parent(&path), &path),
+        Err(BoundLeaseError::Unbound)
+    ));
+}
+
+#[test]
+fn journaled_execution_rejects_guard_for_another_session_before_mutation() {
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let other = fixture.session();
+    let manifest = fixture.manifest();
+    let folder = DestinationName::new("copy").unwrap();
+    let mut journal =
+        Journal::create(&fixture.root.join("wrong.sqlite"), manifest.manifest(), &folder).unwrap();
+    let source = LocalSource::from_directory(open_directory(&fixture.source)).unwrap();
+    let destination = parent(&fixture.target);
+    let staging = other.try_clone_handle().unwrap();
+    let target = TreeTarget {
+        parent: &destination,
+        parent_path: &fixture.target,
+        instance: ProviderInstanceId(OpaqueId::new("destination").unwrap()),
+        staging: &staging,
+        staging_path: other.path(),
+    };
+    assert!(
+        execute_tree_journaled_with_session(
+            &source,
+            &target,
+            &folder,
+            &manifest,
+            &AtomicBool::new(false),
+            &mut journal,
+            &session,
+        )
+        .is_err()
+    );
+    assert_eq!(journal.root_evidence().unwrap(), None);
+    assert_eq!(journal.session_marker().unwrap(), None);
+    assert!(!fixture.target.join("copy").exists());
 }
