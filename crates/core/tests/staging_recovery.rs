@@ -492,8 +492,12 @@ fn raw_handle_journal_cannot_acquire_marker_bound_lease() {
     let path = session.path().to_owned();
     let manifest = fixture.manifest();
     let folder = DestinationName::new("copy").unwrap();
-    let mut journal =
-        Journal::create(&fixture.root.join("raw.sqlite"), manifest.manifest(), &folder).unwrap();
+    let mut journal = Journal::create(
+        &fixture.root.join("raw.sqlite"),
+        manifest.manifest(),
+        &folder,
+    )
+    .unwrap();
     let source = LocalSource::from_directory(open_directory(&fixture.source)).unwrap();
     let destination = parent(&fixture.target);
     let staging = session.try_clone_handle().unwrap();
@@ -533,8 +537,12 @@ fn journaled_execution_rejects_guard_for_another_session_before_mutation() {
     let other = fixture.session();
     let manifest = fixture.manifest();
     let folder = DestinationName::new("copy").unwrap();
-    let mut journal =
-        Journal::create(&fixture.root.join("wrong.sqlite"), manifest.manifest(), &folder).unwrap();
+    let mut journal = Journal::create(
+        &fixture.root.join("wrong.sqlite"),
+        manifest.manifest(),
+        &folder,
+    )
+    .unwrap();
     let source = LocalSource::from_directory(open_directory(&fixture.source)).unwrap();
     let destination = parent(&fixture.target);
     let staging = other.try_clone_handle().unwrap();
