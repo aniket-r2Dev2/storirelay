@@ -588,7 +588,10 @@ fn bound_remnant_scan_observes_absence_and_unknown_names_without_mutation() {
     assert_eq!(report.entries.len(), 1);
     assert_eq!(report.entries[0].index, 0);
     assert_eq!(report.entries[0].checkpoint, CheckpointState::LocalVerified);
-    assert_eq!(report.entries[0].observation, RemnantObservation::NotObserved);
+    assert_eq!(
+        report.entries[0].observation,
+        RemnantObservation::NotObserved
+    );
     assert_eq!(report.unassociated_entries, 1);
     assert_eq!(
         guard.inspect_remnants(&journal, 1, &cancel),
@@ -680,7 +683,10 @@ fn bound_remnant_scan_preserves_started_checkpoint_and_partial_size() {
         report.entries[0].observation,
         RemnantObservation::IdentityMatch { bytes: 1 }
     );
-    assert_eq!(journal.checkpoints().unwrap()[0].state, CheckpointState::Started);
+    assert_eq!(
+        journal.checkpoints().unwrap()[0].state,
+        CheckpointState::Started
+    );
     assert_eq!(journal.stage_bindings().unwrap(), bindings);
     assert_eq!(fs::read(stage).unwrap(), b"a");
 }
@@ -712,9 +718,12 @@ fn bound_remnant_scan_marks_reused_historical_names_ambiguous() {
         .inspect_remnants(&journal, 2, &AtomicBool::new(false))
         .unwrap();
     assert_eq!(report.entries.len(), 2);
-    assert!(report.entries.iter().all(|entry| {
-        entry.observation == RemnantObservation::Ambiguous
-    }));
+    assert!(
+        report
+            .entries
+            .iter()
+            .all(|entry| { entry.observation == RemnantObservation::Ambiguous })
+    );
     assert_eq!(fs::read(path.join(name)).unwrap(), b"abc");
 }
 
@@ -736,7 +745,10 @@ fn bound_remnant_scan_never_follows_link_to_original_stage() {
     let report = guard
         .inspect_remnants(&journal, 2, &AtomicBool::new(false))
         .unwrap();
-    assert_eq!(report.entries[0].observation, RemnantObservation::Unclassified);
+    assert_eq!(
+        report.entries[0].observation,
+        RemnantObservation::Unclassified
+    );
     assert_eq!(fs::read(original).unwrap(), b"abc");
     assert!(fs::symlink_metadata(path.join(name)).unwrap().is_symlink());
 }

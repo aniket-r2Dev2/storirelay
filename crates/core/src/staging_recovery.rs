@@ -203,7 +203,9 @@ impl BoundStagingLease {
     fn recheck(&self, journal: &Journal) -> Result<(), BoundLeaseError> {
         if journal.root_evidence().map_err(BoundLeaseError::Journal)? != Some(self.root)
             || journal.session_marker().map_err(BoundLeaseError::Journal)? != Some(self.marker)
-            || journal.root_checkpoint().map_err(BoundLeaseError::Journal)?
+            || journal
+                .root_checkpoint()
+                .map_err(BoundLeaseError::Journal)?
                 != RootCheckpoint::Created
         {
             return Err(BoundLeaseError::IdentityMismatch);
