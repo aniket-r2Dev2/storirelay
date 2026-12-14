@@ -1,6 +1,7 @@
 //! Explicit bounded local copy batches over preauthorized native adapters.
 //! No discovery, root acquisition, directory creation or durable resume here.
 
+use crate::journal::{Journal, JournalError};
 use crate::name_policy::collision_key;
 use crate::provider::ObjectKey;
 use crate::provider_io::{Destination, DestinationName, ProviderError};
@@ -95,6 +96,14 @@ pub enum CopyFailure {
     SourceSizeChanged,
     Destination(ProviderError),
     Transfer(TransferError),
+    StageEvidence {
+        failure: ProviderError,
+        abort_error: Option<ProviderError>,
+    },
+    StageJournal {
+        failure: JournalError,
+        abort_error: Option<ProviderError>,
+    },
     /// Commit succeeded; the published name remains and needs reconciliation.
     AfterCommit {
         receipt: TransferReceipt,
@@ -117,12 +126,13 @@ pub struct BatchReport {
     pub stopped: Option<Stopped>,
 }
 
-fn copy_one(
+pub(crate) fn copy_one(
     source: &LocalSource,
     destination: &LocalDestination,
     parent: &ObjectKey,
     item: &CopyItem,
     cancel: &AtomicBool,
+    binding: Option<(&mut Journal, usize, [u8; 17])>,
 ) -> Result<PublishedReceipt, CopyFailure> {
     if cancel.load(Ordering::Acquire) {
         return Err(CopyFailure::Cancelled);
@@ -139,6 +149,23 @@ fn copy_one(
     let stage = destination
         .begin_create(parent, &item.destination)
         .map_err(CopyFailure::Destination)?;
+    if let Some((journal, index, destination_parent)) = binding {
+        let evidence = match stage.native_stage_evidence() {
+            Ok(evidence) => evidence,
+            Err(failure) => {
+                return Err(CopyFailure::StageEvidence {
+                    failure,
+                    abort_error: stage.abort().err(),
+                });
+            }
+        };
+        if let Err(failure) = journal.record_stage(index, destination_parent, evidence) {
+            return Err(CopyFailure::StageJournal {
+                failure,
+                abort_error: stage.abort().err(),
+            });
+        }
+    }
     let receipt = transfer_staged(
         &mut input,
         stage,
@@ -171,7 +198,7 @@ pub fn execute_batch(
         stopped: None,
     };
     for (index, item) in batch.items.iter().enumerate() {
-        match copy_one(source, destination, parent, item, cancel) {
+        match copy_one(source, destination, parent, item, cancel, None) {
             Ok(receipt) => {
                 // The immutable plan bounds total bytes and each transfer
                 // enforces its exact length.
