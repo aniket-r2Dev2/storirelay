@@ -217,6 +217,16 @@ pub fn validate_private_stage(file: &File) -> io::Result<()> {
     privacy::validate(file)
 }
 
+/// Observe an already opened non-reparse, single-link regular file.
+/// No pathname lookup or durable identity guarantee.
+pub fn regular_file_identity(file: &File) -> io::Result<(u32, u64)> {
+    let value = checked_info(file, false)?;
+    Ok((
+        value.dwVolumeSerialNumber,
+        (u64::from(value.nFileIndexHigh) << 32) | u64::from(value.nFileIndexLow),
+    ))
+}
+
 /// Return identity of an opened private non-reparse, single-link stage.
 /// This is advisory native metadata, not durable file identity.
 pub fn private_stage_identity(file: &File) -> io::Result<(u32, u64)> {

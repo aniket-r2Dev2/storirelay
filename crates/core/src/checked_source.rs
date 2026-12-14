@@ -54,6 +54,15 @@ impl CheckedSource {
         })
     }
 
+    pub(crate) fn published_identity(
+        &self,
+        parent: &File,
+    ) -> Result<[u8; 17], crate::root_identity::RootError> {
+        self.unchanged()
+            .map_err(|_| crate::root_identity::RootError::Mismatch)?;
+        crate::root_identity::published_file_evidence(parent, &self.file)
+    }
+
     pub fn expected_bytes(&self) -> u64 {
         self.initial.len
     }
