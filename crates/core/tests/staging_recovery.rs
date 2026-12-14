@@ -23,8 +23,7 @@ use storirelay_core::recursive_copy::{
 };
 use storirelay_core::staging_recovery::{
     BoundLeaseError, BoundStagingLease, RecoveryError, RemnantInspectionError, RemnantObservation,
-    SessionState,
-    acquire_bound_staging_lease, inventory,
+    SessionState, acquire_bound_staging_lease, inventory,
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -883,13 +882,19 @@ fn interrupted_report_keeps_started_partial_and_pending_entries_unresolved() {
     assert_eq!(report.attempted_receipts, 0);
     assert_eq!(report.reserved_read_bytes, 0);
     assert_eq!(report.entries[0].checkpoint.state, CheckpointState::Started);
-    assert_eq!(report.entries[0].published, PublishedObservation::NotVerified);
+    assert_eq!(
+        report.entries[0].published,
+        PublishedObservation::NotVerified
+    );
     assert_eq!(
         report.entries[0].stage,
         StageObservation::Named(RemnantObservation::IdentityMatch { bytes: 1 })
     );
     assert_eq!(report.entries[1].checkpoint.state, CheckpointState::Pending);
-    assert_eq!(report.entries[1].published, PublishedObservation::NotVerified);
+    assert_eq!(
+        report.entries[1].published,
+        PublishedObservation::NotVerified
+    );
     assert_eq!(report.entries[1].stage, StageObservation::NoAssociation);
     assert_eq!(journal.checkpoints().unwrap(), before);
     assert_eq!(fs::read(stage).unwrap(), b"a");

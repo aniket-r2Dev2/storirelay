@@ -134,8 +134,11 @@ pub fn inspect_interrupted_migration(
         if binding.stage.name().is_some() {
             return Err(Error::Changed);
         }
-        report.entries.get_mut(binding.index).ok_or(Error::Changed)?.stage =
-            StageObservation::Unnamed;
+        report
+            .entries
+            .get_mut(binding.index)
+            .ok_or(Error::Changed)?
+            .stage = StageObservation::Unnamed;
     }
     #[cfg(any(target_os = "macos", windows))]
     {
@@ -150,7 +153,10 @@ pub fn inspect_interrupted_migration(
         }
         report.unassociated_staging_entries = Some(remnants.unassociated_entries);
         for (remnant, binding) in remnants.entries.iter().zip(&bindings) {
-            let entry = report.entries.get_mut(remnant.index).ok_or(Error::Changed)?;
+            let entry = report
+                .entries
+                .get_mut(remnant.index)
+                .ok_or(Error::Changed)?;
             if binding.index != remnant.index || entry.checkpoint.state != remnant.checkpoint {
                 return Err(Error::Changed);
             }
@@ -203,7 +209,9 @@ pub fn inspect_interrupted_migration(
     check_cancel()?;
     inspect_reviewed_recovery_roots(journal, folder, roots, reviewed).map_err(Error::Roots)?;
     #[cfg(any(target_os = "macos", windows))]
-    lease.recheck(journal).map_err(|error| Error::Remnants(RemnantInspectionError::Lease(error)))?;
+    lease
+        .recheck(journal)
+        .map_err(|error| Error::Remnants(RemnantInspectionError::Lease(error)))?;
     if journal.root_evidence().map_err(Error::Journal)? != root
         || journal.session_marker().map_err(Error::Journal)? != marker
         || journal.checkpoints().map_err(Error::Journal)? != checkpoints
