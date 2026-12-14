@@ -872,6 +872,112 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
+    fn stage_binding_requires_started_file_and_cannot_be_replaced() {
+        let fixture = Fixture::new();
+        let mut journal =
+            Journal::create(&fixture.path(), &fixture.manifest("source"), &folder()).unwrap();
+        let roots = NativeRoots {
+            source: synthetic_id(1),
+            destination_parent: synthetic_id(2),
+            staging: None,
+        };
+        let parent = synthetic_id(3);
+        let stage = NativeStageEvidence {
+            directory: parent,
+            file: synthetic_id(4),
+            name: None,
+        };
+        journal.begin_bound_root(roots).unwrap();
+        journal.record_bound_root(roots, parent).unwrap();
+        assert_eq!(
+            journal.record_stage(1, parent, stage.clone()),
+            Err(JournalError::InvalidTransition)
+        );
+        journal.begin(0).unwrap();
+        assert_eq!(
+            journal.record_stage(0, parent, stage.clone()),
+            Err(JournalError::InvalidTransition)
+        );
+        journal.record_directory(0).unwrap();
+        journal.begin(1).unwrap();
+        assert_eq!(
+            journal.record_receipt(1, &receipt(3)),
+            Err(JournalError::InvalidTransition)
+        );
+        let mut wrong = stage.clone();
+        wrong.directory = synthetic_id(5);
+        assert_eq!(
+            journal.record_stage(1, parent, wrong),
+            Err(JournalError::InvalidRecord)
+        );
+        journal.record_stage(1, parent, stage.clone()).unwrap();
+        assert_eq!(
+            journal.record_stage(1, parent, stage.clone()),
+            Err(JournalError::InvalidTransition)
+        );
+        drop(journal);
+        let mut journal = Journal::open(&fixture.path()).unwrap();
+        let expected = vec![StageBinding {
+            index: 1,
+            destination_parent: parent,
+            stage,
+        }];
+        assert_eq!(journal.stage_bindings().unwrap(), expected);
+        assert_eq!(
+            journal.checkpoints().unwrap()[1].state,
+            CheckpointState::Started
+        );
+        journal.record_receipt(1, &receipt(3)).unwrap();
+        drop(journal);
+        let journal = Journal::open(&fixture.path()).unwrap();
+        assert_eq!(journal.stage_bindings().unwrap(), expected);
+        assert_eq!(
+            journal.checkpoints().unwrap()[1].state,
+            CheckpointState::LocalVerified
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn malformed_stage_binding_is_rejected_on_reopen() {
+        let fixture = Fixture::new();
+        let mut journal =
+            Journal::create(&fixture.path(), &fixture.manifest("source"), &folder()).unwrap();
+        let roots = NativeRoots {
+            source: synthetic_id(1),
+            destination_parent: synthetic_id(2),
+            staging: None,
+        };
+        let parent = synthetic_id(3);
+        journal.begin_bound_root(roots).unwrap();
+        journal.record_bound_root(roots, parent).unwrap();
+        journal.begin(0).unwrap();
+        journal.record_directory(0).unwrap();
+        journal.begin(1).unwrap();
+        journal
+            .record_stage(
+                1,
+                parent,
+                NativeStageEvidence {
+                    directory: parent,
+                    file: synthetic_id(4),
+                    name: None,
+                },
+            )
+            .unwrap();
+        journal
+            .db
+            .execute("UPDATE stage_binding SET stage_file=zeroblob(17)", [])
+            .unwrap();
+        drop(journal);
+        assert!(matches!(
+            Journal::open(&fixture.path()),
+            Err(JournalError::InvalidRecord)
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
     fn bound_root_rejects_mismatch_and_preserves_evidence() {
         let fixture = Fixture::new();
         let mut journal =
