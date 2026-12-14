@@ -36,6 +36,8 @@ pub mod published;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod receipt_reconciliation;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod recovery_review;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod recovery_roots;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod recursive_copy;
