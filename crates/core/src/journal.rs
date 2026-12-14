@@ -937,6 +937,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn named_stage_binding_requires_exact_session_and_safe_generated_name() {
+        let id = |index| {
+            let mut id = [0; 17];
+            id[0] = 2;
+            id[1] = 9;
+            id[9] = index;
+            id
+        };
+        let root = RootEvidence {
+            roots: NativeRoots {
+                source: id(1),
+                destination_parent: id(2),
+                staging: Some(id(3)),
+            },
+            created: Some(id(4)),
+        };
+        let mut binding = StageBinding {
+            index: 0,
+            destination_parent: id(4),
+            stage: NativeStageEvidence {
+                directory: id(3),
+                file: id(5),
+                name: Some(".storirelay-123-0000000000000001".to_owned()),
+            },
+        };
+        assert!(valid_stage_binding(root, &binding));
+        for invalid in [None, Some("../file"), Some(".storirelay-lease-v1")] {
+            binding.stage.name = invalid.map(str::to_owned);
+            assert!(!valid_stage_binding(root, &binding));
+        }
+        binding.stage.name = Some(".storirelay-123-0000000000000001".to_owned());
+        binding.stage.directory = id(6);
+        assert!(!valid_stage_binding(root, &binding));
+        binding.stage.directory = id(3);
+        binding.stage.file[1] = 10;
+        assert!(!valid_stage_binding(root, &binding));
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn malformed_stage_binding_is_rejected_on_reopen() {
