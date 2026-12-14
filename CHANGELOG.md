@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Hold an existing cooperative staging lease for a matching native-bound journal on macOS and Windows without authorizing recovery mutations.
 - Compare freshly reviewed local metadata mappings against journal records without relying on snapshot IDs or authorizing recovery.
 - Add advisory read-only recovery root inspection with fresh handle checks, handle-relative child lookup, exact folder matching and conservative refusal of missing, substituted or uncertain roots.
 - Persist platform-tagged native directory identity evidence with root intent and exclusive child completion; no automatic recovery or authorization.

@@ -2,8 +2,9 @@
 //! Cooperative lease observations are not evidence of a crash or publication.
 
 use crate::directory::DirectoryParent;
+use crate::journal::{Journal, JournalError, RootCheckpoint};
 use crate::provider_io::ProviderError;
-use crate::root_identity::{RootError, RootWitness};
+use crate::root_identity::{RootError, RootWitness, directory_evidence};
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
@@ -44,6 +45,102 @@ pub struct SessionReport {
 pub struct RecoveryReport {
     pub sessions: Vec<SessionReport>,
     pub unrelated_entries: usize,
+}
+
+/// Errors acquiring an existing cooperative lease for a recorded staging root.
+/// None of these observations establishes that a prior process crashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundLeaseError {
+    Journal(JournalError),
+    Unbound,
+    UncertainCreation,
+    Root(RootError),
+    IdentityMismatch,
+    InvalidSession,
+    Busy,
+}
+
+/// Holds the existing native marker lease and the checked directory handles.
+/// Keep this guard alive throughout advisory inspection. It is not authority
+/// to recover or delete a stage and does not exclude uncooperative clients.
+#[must_use = "retain the cooperative lease during inspection"]
+pub struct BoundStagingLease {
+    _lease: File,
+    _directory: File,
+    _witness: RootWitness,
+}
+
+/// Acquire an existing marker for the exact staging directory recorded in a
+/// created, native-bound journal. The caller must separately authorize roots
+/// and hold exclusive job ownership, exclude namespace/ACL mutation, and
+/// ensure the directory is private and nonsynced. Never create a marker or
+/// open stage contents, modify checkpoints, or authorize resume/cleanup.
+/// Native IDs can be reused; this is cooperative exclusion, not durable
+/// session identity or evidence of an inactive process.
+pub fn acquire_bound_staging_lease(
+    journal: &Journal,
+    session: &DirectoryParent,
+    session_path: &Path,
+) -> Result<BoundStagingLease, BoundLeaseError> {
+    let state = journal
+        .root_checkpoint()
+        .map_err(BoundLeaseError::Journal)?;
+    let evidence = journal
+        .root_evidence()
+        .map_err(BoundLeaseError::Journal)?
+        .ok_or(BoundLeaseError::Unbound)?;
+    if state != RootCheckpoint::Created || evidence.created.is_none() {
+        return Err(BoundLeaseError::UncertainCreation);
+    }
+    let expected = evidence.roots.staging.ok_or(BoundLeaseError::Unbound)?;
+    let witness = RootWitness::capture(session_path).map_err(BoundLeaseError::Root)?;
+    let directory = session
+        .try_clone_handle()
+        .map_err(|_| BoundLeaseError::InvalidSession)?;
+    witness
+        .check_handle(&directory)
+        .map_err(BoundLeaseError::Root)?;
+    if directory_evidence(&directory).map_err(BoundLeaseError::Root)? != expected {
+        return Err(BoundLeaseError::IdentityMismatch);
+    }
+    if !witness
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| generated(name, ".storirelay-session-"))
+    {
+        return Err(BoundLeaseError::InvalidSession);
+    }
+    native::private_directory(&directory).map_err(|_| BoundLeaseError::InvalidSession)?;
+    let lease = native::probe_lease(&directory).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            BoundLeaseError::Busy
+        } else {
+            BoundLeaseError::InvalidSession
+        }
+    })?;
+    if lease
+        .metadata()
+        .map_err(|_| BoundLeaseError::InvalidSession)?
+        .len()
+        != 0
+    {
+        return Err(BoundLeaseError::InvalidSession);
+    }
+    witness
+        .check_handle(&directory)
+        .map_err(BoundLeaseError::Root)?;
+    native::private_directory(&directory).map_err(|_| BoundLeaseError::InvalidSession)?;
+    if directory_evidence(&directory).map_err(BoundLeaseError::Root)? != expected
+        || journal.root_evidence().map_err(BoundLeaseError::Journal)? != Some(evidence)
+    {
+        return Err(BoundLeaseError::IdentityMismatch);
+    }
+    Ok(BoundStagingLease {
+        _lease: lease,
+        _directory: directory,
+        _witness: witness,
+    })
 }
 
 fn generated(name: &str, prefix: &str) -> bool {
