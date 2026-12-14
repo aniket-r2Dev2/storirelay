@@ -43,10 +43,7 @@ impl PrivateStaging {
 
     /// Observe the identity of the held marker against the supplied stage handle.
     /// The session guard remains borrowed throughout journaled execution.
-    pub(crate) fn marker_for(
-        &self,
-        directory: &File,
-    ) -> Result<[u8; 17], StagingError> {
+    pub(crate) fn marker_for(&self, directory: &File) -> Result<[u8; 17], StagingError> {
         self.witness
             .check_handle(directory)
             .map_err(StagingError::Root)?;
