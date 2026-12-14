@@ -13,8 +13,8 @@ use storirelay_core::provider::{OpaqueId, ProviderInstanceId};
 use storirelay_core::provider_io::{CommitEvidence, DestinationName, ProviderError};
 use storirelay_core::published::PublicationError;
 use storirelay_core::receipt_reconciliation::{
-    ReceiptAudit, ReceiptAuditError, ReceiptAuditLimits, ReceiptInspectionError, ReceiptObservation,
-    audit_published_receipts, inspect_published_receipt,
+    ReceiptAudit, ReceiptAuditError, ReceiptAuditLimits, ReceiptInspectionError,
+    ReceiptObservation, audit_published_receipts, inspect_published_receipt,
 };
 use storirelay_core::recovery_roots::{
     AuthorizedRoot, RecoveryRootError, RecoveryRoots, inspect_recovery_roots,

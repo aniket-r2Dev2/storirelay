@@ -1,7 +1,9 @@
-//! Read-only observation of one historical published file receipt.
+//! Read-only observation and bounded audit of historical published receipts.
 //! Never adopts uncertain files, modifies checkpoints, or authorizes recovery.
 
-use crate::journal::{Checkpoint, CheckpointState, Journal, JournalError, RootEvidence, StageBinding};
+use crate::journal::{
+    Checkpoint, CheckpointState, Journal, JournalError, RootEvidence, StageBinding,
+};
 use crate::local_copy::LocalSource;
 use crate::local_manifest::LocalManifest;
 use crate::manifest::{ManifestEntry, ManifestKind};
