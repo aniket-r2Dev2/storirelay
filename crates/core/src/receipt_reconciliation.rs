@@ -1,10 +1,12 @@
-//! Read-only observation of one historical published file receipt.
+//! Read-only observation and bounded audit of historical published receipts.
 //! Never adopts uncertain files, modifies checkpoints, or authorizes recovery.
 
-use crate::journal::{CheckpointState, Journal, JournalError};
+use crate::journal::{
+    Checkpoint, CheckpointState, Journal, JournalError, RootEvidence, StageBinding,
+};
 use crate::local_copy::LocalSource;
 use crate::local_manifest::LocalManifest;
-use crate::manifest::ManifestKind;
+use crate::manifest::{ManifestEntry, ManifestKind};
 use crate::provider_io::{CommitEvidence, DestinationName, ProviderError};
 use crate::published::{PublicationError, verify_reader};
 use crate::recovery_roots::{RecoveryRootError, RecoveryRoots, inspect_reviewed_recovery_roots};
@@ -29,6 +31,7 @@ pub enum ReceiptInspectionError {
     Root(RootError),
     InvalidEntry,
     BudgetExceeded,
+    JournalChanged,
     Cancelled,
     IdentityMismatch,
     Open(ProviderError),
@@ -68,7 +71,6 @@ pub fn inspect_published_receipt(
     if entry.kind != checkpoint.kind {
         return Err(Error::InvalidEntry);
     }
-    let sha256 = checkpoint.checksum.ok_or(Error::InvalidEntry)?;
     if bytes > max_bytes {
         return Err(Error::BudgetExceeded);
     }
@@ -82,6 +84,35 @@ pub fn inspect_published_receipt(
         .root_evidence()
         .map_err(Error::Journal)?
         .ok_or(Error::InvalidEntry)?;
+    inspect_bound_receipt(folder, roots, entry, checkpoint, &binding, evidence, cancel)?;
+    inspect_reviewed_recovery_roots(journal, folder, roots, reviewed).map_err(Error::Roots)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    Ok(ReceiptObservation::Match)
+}
+
+/// Inspect one historical association without rereading the full journal.
+fn inspect_bound_receipt(
+    folder: &DestinationName,
+    roots: &RecoveryRoots<'_>,
+    entry: &ManifestEntry,
+    checkpoint: &Checkpoint,
+    binding: &StageBinding,
+    evidence: RootEvidence,
+    cancel: &AtomicBool,
+) -> Result<(), ReceiptInspectionError> {
+    use ReceiptInspectionError as Error;
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    let ManifestKind::File { bytes } = checkpoint.kind else {
+        return Err(Error::InvalidEntry);
+    };
+    if entry.kind != checkpoint.kind || checkpoint.index != binding.index {
+        return Err(Error::InvalidEntry);
+    }
+    let sha256 = checkpoint.checksum.ok_or(Error::InvalidEntry)?;
     let parts: Vec<&str> = entry
         .path
         .as_path()
@@ -140,9 +171,133 @@ pub fn inspect_published_receipt(
     if reopened.published_identity(&parent).map_err(Error::Root)? != binding.stage.file() {
         return Err(Error::IdentityMismatch);
     }
-    inspect_reviewed_recovery_roots(journal, folder, roots, reviewed).map_err(Error::Roots)?;
     if cancel.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
-    Ok(ReceiptObservation::Match)
+    Ok(())
+}
+
+/// Limits for one complete advisory audit. The byte budget counts the sum
+/// of recorded lengths of verified files, not metadata I/O or EOF probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptAuditLimits {
+    pub max_entries: usize,
+    pub max_bytes: u64,
+}
+
+/// Summary of a completed audit, not a certification of the entire tree.
+/// Directories and unresolved entries are counted, never adopted or opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptAudit {
+    pub matched_files: usize,
+    pub matched_bytes: u64,
+    pub skipped_entries: usize,
+}
+
+/// A failed audit returns the first failing manifest index, when applicable.
+/// No successful whole-job report is returned for a partial observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptAuditError {
+    pub index: Option<usize>,
+    pub failure: ReceiptInspectionError,
+}
+
+impl From<ReceiptInspectionError> for ReceiptAuditError {
+    fn from(failure: ReceiptInspectionError) -> Self {
+        Self {
+            index: None,
+            failure,
+        }
+    }
+}
+
+/// Audit all LocalVerified file receipts in manifest order. Preflight the
+/// entire entry and recorded-byte budget before opening any published file.
+/// Load checkpoint and stage records once; use native handle-relative
+/// inspection for each verified entry. Recheck journal evidence and roots
+/// before reporting success. Requires exclusive job ownership and a trusted
+/// quiescent namespace throughout; this is not a filesystem or DB snapshot.
+/// No retry, checkpoint transition, stage inspection or recovery authority.
+pub fn audit_published_receipts(
+    journal: &Journal,
+    folder: &DestinationName,
+    roots: &RecoveryRoots<'_>,
+    reviewed: &LocalManifest,
+    limits: ReceiptAuditLimits,
+    cancel: &AtomicBool,
+) -> Result<ReceiptAudit, ReceiptAuditError> {
+    use ReceiptInspectionError as Error;
+    let check_cancel = || {
+        if cancel.load(Ordering::Acquire) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
+    let entries = reviewed.manifest().entries();
+    if entries.len() > limits.max_entries {
+        return Err(Error::BudgetExceeded.into());
+    }
+    inspect_reviewed_recovery_roots(journal, folder, roots, reviewed).map_err(Error::Roots)?;
+    let checkpoints = journal.checkpoints().map_err(Error::Journal)?;
+    let bindings = journal.stage_bindings().map_err(Error::Journal)?;
+    let evidence = journal
+        .root_evidence()
+        .map_err(Error::Journal)?
+        .ok_or(Error::InvalidEntry)?;
+    let marker = journal.session_marker().map_err(Error::Journal)?;
+    if checkpoints.len() != entries.len() {
+        return Err(Error::InvalidEntry.into());
+    }
+    let mut report = ReceiptAudit {
+        matched_files: 0,
+        matched_bytes: 0,
+        skipped_entries: 0,
+    };
+    for (entry, checkpoint) in entries.iter().zip(&checkpoints) {
+        check_cancel()?;
+        if entry.kind != checkpoint.kind {
+            return Err(Error::InvalidEntry.into());
+        }
+        if checkpoint.state == CheckpointState::LocalVerified {
+            let ManifestKind::File { bytes } = checkpoint.kind else {
+                return Err(Error::InvalidEntry.into());
+            };
+            report.matched_bytes = report
+                .matched_bytes
+                .checked_add(bytes)
+                .filter(|&total| total <= limits.max_bytes)
+                .ok_or(Error::BudgetExceeded)?;
+            report.matched_files += 1;
+        } else {
+            report.skipped_entries += 1;
+        }
+    }
+    for (entry, checkpoint) in entries.iter().zip(&checkpoints) {
+        check_cancel()?;
+        if checkpoint.state != CheckpointState::LocalVerified {
+            continue;
+        }
+        let at = |failure| ReceiptAuditError {
+            index: Some(checkpoint.index),
+            failure,
+        };
+        let binding = bindings
+            .binary_search_by_key(&checkpoint.index, |binding| binding.index)
+            .map(|index| &bindings[index])
+            .map_err(|_| at(Error::InvalidEntry))?;
+        inspect_bound_receipt(folder, roots, entry, checkpoint, binding, evidence, cancel)
+            .map_err(at)?;
+    }
+    inspect_reviewed_recovery_roots(journal, folder, roots, reviewed).map_err(Error::Roots)?;
+    if journal.checkpoints().map_err(Error::Journal)? != checkpoints
+        || journal.stage_bindings().map_err(Error::Journal)? != bindings
+        || journal.root_evidence().map_err(Error::Journal)? != Some(evidence)
+        || journal.session_marker().map_err(Error::Journal)? != marker
+    {
+        return Err(Error::JournalChanged.into());
+    }
+    check_cancel()?;
+    Ok(report)
 }
