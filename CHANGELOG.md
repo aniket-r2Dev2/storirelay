@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Classify unresolved inspection report observations for advisory recovery review; never grant recovery execution authority.
 - Combine historical checkpoints, published receipt observations and named remnant observations in a bounded read-only interrupted migration report.
 - Audit verified published receipts across a bounded reviewed job with aggregate budgets, indexed failures and no recovery mutations.
 - Inspect historical named private staging remnants under a marker-bound lease, classifying exact-name identity matches, replacements, ambiguous names and unobserved associations without recovery mutations.

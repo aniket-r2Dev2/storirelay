@@ -161,3 +161,220 @@ pub fn assess_recovery_review(report: &InterruptedReport) -> Result<RecoveryRevi
     }
     Ok(review)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interrupted_report::EntryInspection;
+    use crate::journal::Checkpoint;
+    use crate::published::PublicationError;
+    use crate::receipt_reconciliation::ReceiptInspectionError;
+    use crate::transfer::Sha256Digest;
+
+    fn stage() -> StageObservation {
+        #[cfg(target_os = "linux")]
+        {
+            StageObservation::Unnamed
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            StageObservation::Named(RemnantObservation::NotObserved)
+        }
+    }
+
+    fn row(index: usize, state: CheckpointState, kind: ManifestKind) -> EntryInspection {
+        let verified = state == CheckpointState::LocalVerified;
+        EntryInspection {
+            checkpoint: Checkpoint {
+                index,
+                kind,
+                state,
+                checksum: verified.then(|| Sha256Digest::from_bytes([0; 32])),
+            },
+            published: if verified {
+                PublishedObservation::Match
+            } else {
+                PublishedObservation::NotVerified
+            },
+            stage: if verified {
+                stage()
+            } else {
+                StageObservation::NoAssociation
+            },
+        }
+    }
+
+    fn report(entries: Vec<EntryInspection>, attempts: usize, bytes: u64) -> InterruptedReport {
+        InterruptedReport {
+            entries,
+            attempted_receipts: attempts,
+            reserved_read_bytes: bytes,
+            unassociated_staging_entries: if cfg!(target_os = "linux") {
+                None
+            } else {
+                Some(0)
+            },
+        }
+    }
+
+    #[test]
+    fn review_preserves_uninspected_and_interrupted_outcomes() {
+        let file = ManifestKind::File { bytes: 3 };
+        let input = report(
+            vec![
+                row(0, CheckpointState::DirectoryRecorded, ManifestKind::Directory),
+                row(1, CheckpointState::LocalVerified, file),
+                row(2, CheckpointState::Started, file),
+                row(3, CheckpointState::Pending, file),
+            ],
+            1,
+            4,
+        );
+        let review = assess_recovery_review(&input).unwrap();
+        assert_eq!(review.matching_published_receipts, 1);
+        assert_eq!(
+            review.findings,
+            vec![
+                ReviewFinding {
+                    index: 0,
+                    reason: ReviewReason::DirectoryNotVerified,
+                },
+                ReviewFinding {
+                    index: 2,
+                    reason: ReviewReason::InterruptedOutcomeUnknown,
+                },
+                ReviewFinding {
+                    index: 2,
+                    reason: ReviewReason::StageAssociationMissing,
+                },
+                ReviewFinding {
+                    index: 3,
+                    reason: ReviewReason::PendingNotInspected,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn review_separates_deferred_receipts_and_failed_attempts() {
+        let file = ManifestKind::File { bytes: 0 };
+        let mut input = report(
+            vec![
+                row(0, CheckpointState::LocalVerified, file),
+                row(1, CheckpointState::LocalVerified, file),
+            ],
+            1,
+            1,
+        );
+        input.entries[0].published = PublishedObservation::Deferred;
+        input.entries[1].published = PublishedObservation::MismatchOrUnavailable(
+            ReceiptInspectionError::Content(PublicationError::ChecksumMismatch),
+        );
+        let review = assess_recovery_review(&input).unwrap();
+        assert_eq!(review.matching_published_receipts, 0);
+        assert_eq!(
+            review.findings,
+            vec![
+                ReviewFinding {
+                    index: 0,
+                    reason: ReviewReason::ReceiptDeferred,
+                },
+                ReviewFinding {
+                    index: 1,
+                    reason: ReviewReason::ReceiptMismatchOrUnavailable,
+                },
+            ]
+        );
+        input.reserved_read_bytes = 0;
+        assert_eq!(
+            assess_recovery_review(&input),
+            Err(ReviewError::InconsistentReport)
+        );
+    }
+
+    #[test]
+    fn review_rejects_inconsistent_ordinals_progress_and_receipt_evidence() {
+        let file = ManifestKind::File { bytes: 1 };
+        let mut input = report(vec![row(1, CheckpointState::Pending, file)], 0, 0);
+        assert_eq!(
+            assess_recovery_review(&input),
+            Err(ReviewError::InconsistentReport)
+        );
+        input.entries = vec![
+            row(0, CheckpointState::Started, file),
+            row(1, CheckpointState::LocalVerified, file),
+        ];
+        input.attempted_receipts = 1;
+        input.reserved_read_bytes = 2;
+        assert_eq!(
+            assess_recovery_review(&input),
+            Err(ReviewError::InconsistentReport)
+        );
+        input.entries = vec![row(0, CheckpointState::LocalVerified, file)];
+        input.entries[0].stage = StageObservation::NoAssociation;
+        assert_eq!(
+            assess_recovery_review(&input),
+            Err(ReviewError::InconsistentReport)
+        );
+        input.entries[0].stage = stage();
+        input.entries[0].checkpoint.checksum = None;
+        assert_eq!(
+            assess_recovery_review(&input),
+            Err(ReviewError::InconsistentReport)
+        );
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn review_retains_named_stage_anomalies_even_for_matching_receipts() {
+        let file = ManifestKind::File { bytes: 3 };
+        let mut input = report(
+            vec![
+                row(0, CheckpointState::LocalVerified, file),
+                row(1, CheckpointState::LocalVerified, file),
+                row(2, CheckpointState::LocalVerified, file),
+                row(3, CheckpointState::NeedsReconciliation, file),
+            ],
+            3,
+            12,
+        );
+        input.entries[0].stage =
+            StageObservation::Named(RemnantObservation::IdentityMatch { bytes: 1 });
+        input.entries[1].stage = StageObservation::Named(RemnantObservation::IdentityMismatch);
+        input.entries[2].stage = StageObservation::Named(RemnantObservation::Ambiguous);
+        input.entries[3].stage = StageObservation::Named(RemnantObservation::NotObserved);
+        input.unassociated_staging_entries = Some(2);
+        let review = assess_recovery_review(&input).unwrap();
+        assert_eq!(review.matching_published_receipts, 3);
+        assert_eq!(review.unassociated_staging_entries, Some(2));
+        assert_eq!(
+            review.findings.iter().map(|f| f.reason).collect::<Vec<_>>(),
+            vec![
+                ReviewReason::NamedStagePresent,
+                ReviewReason::NamedStageMismatchOrUnavailable,
+                ReviewReason::NamedStageAmbiguous,
+                ReviewReason::InterruptedOutcomeUnknown,
+                ReviewReason::NamedStageNotObserved,
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn review_unnamed_interrupted_stage_remains_uninspectable() {
+        let mut entry = row(
+            0,
+            CheckpointState::NeedsReconciliation,
+            ManifestKind::File { bytes: 1 },
+        );
+        entry.stage = StageObservation::Unnamed;
+        let review = assess_recovery_review(&report(vec![entry], 0, 0)).unwrap();
+        assert_eq!(
+            review.findings.iter().map(|f| f.reason).collect::<Vec<_>>(),
+            vec![
+                ReviewReason::InterruptedOutcomeUnknown,
+                ReviewReason::UnnamedStageNotInspectable,
+            ]
+        );
+    }
+}
