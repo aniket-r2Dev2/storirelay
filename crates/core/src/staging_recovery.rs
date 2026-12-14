@@ -2,12 +2,14 @@
 //! Cooperative lease observations are not evidence of a crash or publication.
 
 use crate::directory::DirectoryParent;
-use crate::journal::{Journal, JournalError, RootCheckpoint};
+use crate::journal::{CheckpointState, Journal, JournalError, RootCheckpoint, RootEvidence};
 use crate::provider_io::ProviderError;
 use crate::root_identity::{RootError, RootWitness, directory_evidence};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const LEASE_NAME: &str = ".storirelay-lease-v1";
 pub const MAX_INVENTORY_ENTRIES: usize = 20_000;
@@ -65,9 +67,11 @@ pub enum BoundLeaseError {
 /// to recover or delete a stage and does not exclude uncooperative clients.
 #[must_use = "retain the cooperative lease during inspection"]
 pub struct BoundStagingLease {
-    _lease: File,
-    _directory: File,
-    _witness: RootWitness,
+    lease: File,
+    directory: File,
+    witness: RootWitness,
+    root: RootEvidence,
+    marker: [u8; 17],
 }
 
 /// Acquire an existing marker for the exact staging directory recorded in a
@@ -146,10 +150,170 @@ pub fn acquire_bound_staging_lease(
         return Err(BoundLeaseError::IdentityMismatch);
     }
     Ok(BoundStagingLease {
-        _lease: lease,
-        _directory: directory,
-        _witness: witness,
+        lease,
+        directory,
+        witness,
+        root: evidence,
+        marker,
     })
+}
+
+/// Observations of historical named stage associations; never recovery decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemnantObservation {
+    /// No entry with the exact recorded spelling was observed.
+    NotObserved,
+    /// The exact name and native identity match; size is metadata only.
+    IdentityMatch { bytes: u64 },
+    /// A private regular file at the recorded name has a different identity.
+    IdentityMismatch,
+    /// The name cannot be inspected safely (including sharing conflicts).
+    Unclassified,
+    /// More than one historical association uses this name.
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemnantEntry {
+    pub index: usize,
+    pub checkpoint: CheckpointState,
+    pub observation: RemnantObservation,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemnantReport {
+    pub entries: Vec<RemnantEntry>,
+    /// Observed names other than the marker with no exact historical association.
+    /// These objects are not opened and may include unrelated files.
+    pub unassociated_entries: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemnantInspectionError {
+    Lease(BoundLeaseError),
+    Journal(JournalError),
+    InvalidLimit,
+    LimitExceeded,
+    Cancelled,
+    Changed,
+    Io,
+}
+
+impl BoundStagingLease {
+    fn recheck(&self, journal: &Journal) -> Result<(), BoundLeaseError> {
+        if journal.root_evidence().map_err(BoundLeaseError::Journal)? != Some(self.root)
+            || journal.session_marker().map_err(BoundLeaseError::Journal)? != Some(self.marker)
+            || journal
+                .root_checkpoint()
+                .map_err(BoundLeaseError::Journal)?
+                != RootCheckpoint::Created
+        {
+            return Err(BoundLeaseError::IdentityMismatch);
+        }
+        self.witness
+            .check_handle(&self.directory)
+            .map_err(BoundLeaseError::Root)?;
+        let directory = directory_evidence(&self.directory).map_err(BoundLeaseError::Root)?;
+        let marker = marker_identity(&self.directory, &self.lease)
+            .map_err(|_| BoundLeaseError::InvalidSession)?;
+        if Some(directory) != self.root.roots.staging || marker != self.marker {
+            return Err(BoundLeaseError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
+    /// Scan only the held private session, using exact historical names and
+    /// native relative opens. Requires exclusive job ownership and a trusted
+    /// quiescent namespace, including during path-based name enumeration.
+    /// The entry limit includes the marker and unrelated names. No data reads,
+    /// writes, deletion, adoption or checkpoint transitions. IDs can be reused;
+    /// even a match does not establish completeness or publication.
+    pub fn inspect_remnants(
+        &self,
+        journal: &Journal,
+        max_entries: usize,
+        cancel: &AtomicBool,
+    ) -> Result<RemnantReport, RemnantInspectionError> {
+        use RemnantInspectionError as Error;
+        let check_cancel = || {
+            if cancel.load(Ordering::Acquire) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        if max_entries == 0 || max_entries > MAX_INVENTORY_ENTRIES {
+            return Err(Error::InvalidLimit);
+        }
+        check_cancel()?;
+        self.recheck(journal).map_err(Error::Lease)?;
+        let bindings = journal.stage_bindings().map_err(Error::Journal)?;
+        let checkpoints = journal.checkpoints().map_err(Error::Journal)?;
+        let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut report = RemnantReport {
+            entries: Vec::with_capacity(bindings.len()),
+            unassociated_entries: 0,
+        };
+        for (position, binding) in bindings.iter().enumerate() {
+            check_cancel()?;
+            let name = binding.stage.name().ok_or(Error::Changed)?;
+            let checkpoint = checkpoints.get(binding.index).ok_or(Error::Changed)?;
+            names.entry(name).or_default().push(position);
+            report.entries.push(RemnantEntry {
+                index: binding.index,
+                checkpoint: checkpoint.state,
+                observation: RemnantObservation::NotObserved,
+            });
+        }
+        let mut remaining = max_entries;
+        for item in fs::read_dir(self.witness.path()).map_err(|_| Error::Io)? {
+            check_cancel()?;
+            spend(&mut remaining).map_err(|_| Error::LimitExceeded)?;
+            let name = item.map_err(|_| Error::Io)?.file_name();
+            if name == LEASE_NAME {
+                continue;
+            }
+            let Some((name, positions)) = name
+                .to_str()
+                .and_then(|name| names.get(name).map(|positions| (name, positions)))
+            else {
+                report.unassociated_entries += 1;
+                continue;
+            };
+            if positions.len() != 1 {
+                for &position in positions {
+                    report.entries[position].observation = RemnantObservation::Ambiguous;
+                }
+                continue;
+            }
+            let position = positions[0];
+            let expected = &bindings[position].stage;
+            let observed = native::open_remnant(&self.directory, name)
+                .ok()
+                .and_then(|file| {
+                    let evidence =
+                        crate::root_identity::stage_evidence(&self.directory, &file, Some(name))
+                            .ok()?;
+                    let bytes = file.metadata().ok()?.len();
+                    Some((evidence, bytes))
+                });
+            report.entries[position].observation = match observed {
+                Some((actual, bytes)) if actual == *expected => {
+                    RemnantObservation::IdentityMatch { bytes }
+                }
+                Some(_) => RemnantObservation::IdentityMismatch,
+                None => RemnantObservation::Unclassified,
+            };
+        }
+        self.recheck(journal).map_err(Error::Lease)?;
+        if journal.stage_bindings().map_err(Error::Journal)? != bindings
+            || journal.checkpoints().map_err(Error::Journal)? != checkpoints
+        {
+            return Err(Error::Changed);
+        }
+        check_cancel()?;
+        Ok(report)
+    }
 }
 
 fn generated(name: &str, prefix: &str) -> bool {
