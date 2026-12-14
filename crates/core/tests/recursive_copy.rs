@@ -1441,3 +1441,80 @@ fn interrupted_report_refuses_invalid_limits_cancellation_and_changed_review() {
         Err(InspectionError::Roots(RecoveryRootError::MappingMismatch))
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_report_bounds_empty_receipts_and_continues_after_file_failure() {
+    let fixture = Fixture::new();
+    mkdir(&fixture.source.join("a")).unwrap();
+    fs::write(fixture.source.join("b"), []).unwrap();
+    fs::write(fixture.source.join("c"), b"abc").unwrap();
+    fs::write(fixture.source.join("d"), []).unwrap();
+    let manifest = fixture.manifest();
+    let mut journal = Journal::create(
+        &fixture.root.join("window.sqlite"),
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .unwrap()
+            .stopped,
+        None
+    );
+    let before = journal.checkpoints().unwrap();
+    fs::write(fixture.target.join("copy/c"), b"xyz").unwrap();
+    let limits = InspectionLimits {
+        receipt_start_index: 0,
+        receipt_checks: 3,
+        read_bytes: 6,
+    };
+    let report = interrupted_report(&fixture, &journal, limits, false).unwrap();
+    assert_eq!(report.entries.len(), 4);
+    assert_eq!(report.attempted_receipts, 3);
+    assert_eq!(report.reserved_read_bytes, 6);
+    assert_eq!(
+        report.entries[0].published,
+        PublishedObservation::NotVerified
+    );
+    assert_eq!(report.entries[1].published, PublishedObservation::Match);
+    assert_eq!(
+        report.entries[2].published,
+        PublishedObservation::MismatchOrUnavailable(ReceiptInspectionError::Content(
+            PublicationError::ChecksumMismatch
+        ))
+    );
+    assert_eq!(report.entries[3].published, PublishedObservation::Match);
+    let limited = interrupted_report(
+        &fixture,
+        &journal,
+        InspectionLimits {
+            receipt_checks: 1,
+            ..limits
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(limited.attempted_receipts, 1);
+    assert_eq!(limited.reserved_read_bytes, 1);
+    assert_eq!(limited.entries[1].published, PublishedObservation::Match);
+    assert_eq!(limited.entries[2].published, PublishedObservation::Deferred);
+    assert_eq!(limited.entries[3].published, PublishedObservation::Deferred);
+    let deferred = interrupted_report(
+        &fixture,
+        &journal,
+        InspectionLimits {
+            read_bytes: 0,
+            ..limits
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(deferred.attempted_receipts, 0);
+    assert_eq!(deferred.reserved_read_bytes, 0);
+    assert_eq!(deferred.entries[1].published, PublishedObservation::Deferred);
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(fs::read(fixture.target.join("copy/c")).unwrap(), b"xyz");
+}
