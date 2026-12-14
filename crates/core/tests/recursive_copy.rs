@@ -5,6 +5,11 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use storirelay_core::directory::{DirectoryError, DirectoryParent};
+#[cfg(target_os = "linux")]
+use storirelay_core::interrupted_report::{
+    InspectionError, InspectionLimits, InterruptedReport, PublishedObservation, StageObservation,
+    inspect_interrupted_migration,
+};
 use storirelay_core::journal::{CheckpointState, Journal, JournalError, RootCheckpoint};
 use storirelay_core::local_copy::{CopyFailure, LocalSource};
 use storirelay_core::local_manifest::LocalManifest;
@@ -1166,5 +1171,129 @@ fn receipt_inspection_checks_nested_parent_and_skips_directory_receipts() {
     assert_eq!(
         inspect_receipt(&fixture, &journal, 1, 3, false),
         Err(ReceiptInspectionError::IdentityMismatch)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn interrupted_report(
+    fixture: &Fixture,
+    journal: &Journal,
+    limits: InspectionLimits,
+    cancelled: bool,
+) -> Result<InterruptedReport, InspectionError> {
+    let source = open_directory(&fixture.source);
+    let parent = open_directory(&fixture.target);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &parent,
+            path: &fixture.target,
+        },
+        staging: None,
+    };
+    inspect_interrupted_migration(
+        journal,
+        &DestinationName::new("copy").unwrap(),
+        &roots,
+        &fixture.manifest_in("report-review"),
+        limits,
+        &AtomicBool::new(cancelled),
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_report_preserves_all_rows_and_reserves_shared_read_budget() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("a"), b"abc").unwrap();
+    fs::write(fixture.source.join("b"), b"def").unwrap();
+    let manifest = fixture.manifest();
+    let path = fixture.root.join("report.sqlite");
+    let mut journal = Journal::create(
+        &path,
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .unwrap()
+            .stopped,
+        None
+    );
+    drop(journal);
+    let journal = Journal::open(&path).unwrap();
+    let before = journal.checkpoints().unwrap();
+    let bindings = journal.stage_bindings().unwrap();
+    fs::write(fixture.target.join("copy/a"), b"xyz").unwrap();
+    let limits = InspectionLimits {
+        receipt_start_index: 0,
+        receipt_checks: 2,
+        read_bytes: 4,
+    };
+    let report = interrupted_report(&fixture, &journal, limits, false).unwrap();
+    assert_eq!(report.entries.len(), 2);
+    assert_eq!(report.attempted_receipts, 1);
+    assert_eq!(report.reserved_read_bytes, 4);
+    assert_eq!(report.unassociated_staging_entries, None);
+    assert_eq!(report.entries[0].stage, StageObservation::Unnamed);
+    assert_eq!(
+        report.entries[0].published,
+        PublishedObservation::MismatchOrUnavailable(ReceiptInspectionError::Content(
+            PublicationError::ChecksumMismatch
+        ))
+    );
+    assert_eq!(report.entries[1].published, PublishedObservation::Deferred);
+    let next = interrupted_report(
+        &fixture,
+        &journal,
+        InspectionLimits {
+            receipt_start_index: 1,
+            ..limits
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(next.entries[0].published, PublishedObservation::Deferred);
+    assert_eq!(next.entries[1].published, PublishedObservation::Match);
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+    assert_eq!(fs::read(fixture.target.join("copy/a")).unwrap(), b"xyz");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_report_refuses_invalid_limits_cancellation_and_changed_review() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let limits = InspectionLimits {
+        receipt_start_index: 0,
+        receipt_checks: 1,
+        read_bytes: 4,
+    };
+    assert_eq!(
+        interrupted_report(&fixture, &journal, limits, true),
+        Err(InspectionError::Cancelled)
+    );
+    assert_eq!(
+        interrupted_report(
+            &fixture,
+            &journal,
+            InspectionLimits {
+                receipt_checks: 129,
+                ..limits
+            },
+            false
+        ),
+        Err(InspectionError::InvalidLimits)
+    );
+    fs::write(fixture.source.join("file"), b"longer").unwrap();
+    assert_eq!(
+        interrupted_report(&fixture, &journal, limits, false),
+        Err(InspectionError::Roots(RecoveryRootError::MappingMismatch))
     );
 }

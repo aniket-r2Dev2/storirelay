@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Combine historical checkpoints, published receipt observations and named remnant observations in a bounded read-only interrupted migration report.
 - Inspect historical named private staging remnants under a marker-bound lease, classifying exact-name identity matches, replacements, ambiguous names and unobserved associations without recovery mutations.
 - Inspect historical verified published receipts against recorded native stage and parent IDs, exact length and SHA-256, without checkpoint transitions or recovery actions.
 - Persist the held private session marker identity with root intent and require a matching marker during journal-bound lease acquisition on macOS and Windows.
