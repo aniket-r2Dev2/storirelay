@@ -612,7 +612,10 @@ impl Journal {
         roots: NativeRoots,
         created: [u8; 17],
     ) -> Result<(), JournalError> {
-        if !roots.valid() || !roots.valid_created(created) || self.session_marker()? == Some(created) {
+        if !roots.valid()
+            || !roots.valid_created(created)
+            || self.session_marker()? == Some(created)
+        {
             return Err(JournalError::InvalidRecord);
         }
         let tx = self
@@ -673,7 +676,9 @@ impl Journal {
             destination_parent,
             stage,
         };
-        if !valid_stage_binding(root, &binding) {
+        if !valid_stage_binding(root, &binding)
+            || self.session_marker()? == Some(binding.stage.file)
+        {
             return Err(JournalError::InvalidRecord);
         }
         let tx = self
@@ -700,6 +705,7 @@ impl Journal {
     /// stage was created; presence does not prove that a stage still exists.
     pub fn stage_bindings(&self) -> Result<Vec<StageBinding>, JournalError> {
         let root = self.root_evidence()?;
+        let marker = self.session_marker()?;
         let mut stmt = self.db.prepare("SELECT s.ordinal,s.destination_parent,s.stage_directory,s.stage_file,s.stage_name,e.kind,e.state FROM stage_binding s LEFT JOIN entry e ON e.ordinal=s.ordinal ORDER BY s.ordinal LIMIT 10001")?;
         let mut rows = stmt.query([])?;
         let mut result = Vec::new();
@@ -723,6 +729,7 @@ impl Journal {
             if index >= MAX_MANIFEST_ENTRIES
                 || row.get::<_, Option<i64>>(5)? != Some(1)
                 || !matches!(row.get::<_, Option<i64>>(6)?, Some(1 | 3 | 4))
+                || marker == Some(binding.stage.file)
                 || !root.is_some_and(|root| valid_stage_binding(root, &binding))
             {
                 return Err(JournalError::InvalidRecord);
@@ -979,6 +986,53 @@ mod tests {
             journal.checkpoints().unwrap()[1].state,
             CheckpointState::LocalVerified
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn marker_intent_is_atomic_and_malformed_evidence_is_refused() {
+        let fixture = Fixture::new();
+        let mut journal =
+            Journal::create(&fixture.path(), &fixture.manifest("source"), &folder()).unwrap();
+        let id = |index| {
+            let mut id = [0; 17];
+            id[0] = 2;
+            id[1] = 9;
+            id[9] = index;
+            id
+        };
+        let roots = NativeRoots {
+            source: id(1),
+            destination_parent: id(2),
+            staging: Some(id(3)),
+        };
+        assert_eq!(
+            journal.begin_bound_root_with_marker(roots, Some(id(3))),
+            Err(JournalError::InvalidRecord)
+        );
+        assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Pending);
+        assert_eq!(journal.session_marker().unwrap(), None);
+        journal
+            .begin_bound_root_with_marker(roots, Some(id(4)))
+            .unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&fixture.path()).unwrap();
+        assert_eq!(journal.root_checkpoint().unwrap(), RootCheckpoint::Started);
+        assert_eq!(journal.session_marker().unwrap(), Some(id(4)));
+        assert_eq!(
+            journal.begin_bound_root_with_marker(roots, Some(id(5))),
+            Err(JournalError::InvalidTransition)
+        );
+        journal.record_bound_root(roots, id(5)).unwrap();
+        journal
+            .db
+            .execute("UPDATE job SET session_marker=zeroblob(17)", [])
+            .unwrap();
+        drop(journal);
+        assert!(matches!(
+            Journal::open(&fixture.path()),
+            Err(JournalError::InvalidRecord)
+        ));
     }
 
     #[test]
