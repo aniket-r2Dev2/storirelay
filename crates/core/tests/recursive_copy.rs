@@ -5,6 +5,10 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use storirelay_core::directory::{DirectoryError, DirectoryParent};
+use storirelay_core::directory_reconciliation::{
+    DirectoryInspectionError, DirectoryInspectionLimits, DirectoryInspectionReport,
+    DirectoryObservation, inspect_directory_checkpoints,
+};
 #[cfg(target_os = "linux")]
 use storirelay_core::interrupted_report::{
     InspectionError, InspectionLimits, InterruptedReport, PublishedObservation, StageObservation,
@@ -1769,4 +1773,312 @@ fn source_receipt_report_does_not_open_uncertain_or_pending_files() {
     assert_eq!(journal.checkpoints().unwrap(), before);
     assert_eq!(fs::read(fixture.source.join("a")).unwrap(), b"abc");
     assert_eq!(fs::read(fixture.target.join("copy/b")).unwrap(), b"def");
+}
+
+fn inspect_directory_report(
+    fixture: &Fixture,
+    journal: &Journal,
+    limits: DirectoryInspectionLimits,
+    cancelled: bool,
+) -> Result<DirectoryInspectionReport, DirectoryInspectionError> {
+    let source = open_directory(&fixture.source);
+    let parent = open_directory(&fixture.target);
+    #[cfg(any(target_os = "macos", windows))]
+    let staging = open_directory(&fixture.staging);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &parent,
+            path: &fixture.target,
+        },
+        #[cfg(target_os = "linux")]
+        staging: None,
+        #[cfg(any(target_os = "macos", windows))]
+        staging: Some(AuthorizedRoot {
+            handle: &staging,
+            path: &fixture.staging,
+        }),
+    };
+    inspect_directory_checkpoints(
+        journal,
+        &DestinationName::new("copy").unwrap(),
+        &roots,
+        &fixture.manifest_in("directory-review"),
+        limits,
+        &AtomicBool::new(cancelled),
+    )
+}
+
+fn directory_job(fixture: &Fixture) -> Journal {
+    for path in ["a", "a/deep", "b"] {
+        mkdir(&fixture.source.join(path)).unwrap();
+    }
+    fs::write(fixture.source.join("c"), b"abc").unwrap();
+    let manifest = fixture.manifest();
+    let path = fixture.root.join("directory-review.sqlite");
+    let mut journal = Journal::create(
+        &path,
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .unwrap()
+            .stopped,
+        None
+    );
+    drop(journal);
+    Journal::open(&path).unwrap()
+}
+
+#[test]
+fn directory_report_preserves_ordinals_and_bounds_component_reservations() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    let before = journal.checkpoints().unwrap();
+    let bindings = journal.stage_bindings().unwrap();
+    fs::write(fixture.target.join("copy/b/unexpected"), b"keep").unwrap();
+    let limits = DirectoryInspectionLimits {
+        start_index: 0,
+        max_checks: 3,
+        max_component_opens: 4,
+    };
+    let report = inspect_directory_report(&fixture, &journal, limits, false).unwrap();
+    assert_eq!(report.entries.len(), 4);
+    assert_eq!(report.attempted_checks, 3);
+    assert_eq!(report.reserved_component_opens, 4);
+    assert_eq!(report.entries[0].destination, DirectoryObservation::Present);
+    assert_eq!(report.entries[1].destination, DirectoryObservation::Present);
+    assert_eq!(report.entries[2].destination, DirectoryObservation::Present);
+    assert_eq!(
+        report.entries[3].destination,
+        DirectoryObservation::NotRecorded
+    );
+    let limited = inspect_directory_report(
+        &fixture,
+        &journal,
+        DirectoryInspectionLimits {
+            start_index: 1,
+            max_checks: 1,
+            max_component_opens: 2,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(limited.attempted_checks, 1);
+    assert_eq!(limited.reserved_component_opens, 2);
+    assert_eq!(limited.entries[0].destination, DirectoryObservation::Deferred);
+    assert_eq!(limited.entries[1].destination, DirectoryObservation::Present);
+    assert_eq!(limited.entries[2].destination, DirectoryObservation::Deferred);
+    let shallow = inspect_directory_report(
+        &fixture,
+        &journal,
+        DirectoryInspectionLimits {
+            start_index: 1,
+            max_component_opens: 1,
+            ..limits
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(shallow.attempted_checks, 1);
+    assert_eq!(shallow.reserved_component_opens, 1);
+    assert_eq!(shallow.entries[1].destination, DirectoryObservation::Deferred);
+    assert_eq!(shallow.entries[2].destination, DirectoryObservation::Present);
+    let zero = inspect_directory_report(
+        &fixture,
+        &journal,
+        DirectoryInspectionLimits {
+            max_component_opens: 0,
+            ..limits
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(zero.attempted_checks, 0);
+    assert_eq!(zero.reserved_component_opens, 0);
+    assert_eq!(zero.entries[1].destination, DirectoryObservation::Deferred);
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+    assert_eq!(
+        fs::read(fixture.target.join("copy/b/unexpected")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(fs::read(fixture.target.join("copy/c")).unwrap(), b"abc");
+}
+
+#[test]
+fn directory_report_detects_missing_and_wrong_kind_ancestors_without_adopting_replacement() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    let before = journal.checkpoints().unwrap();
+    let target = fixture.target.join("copy");
+    fs::rename(target.join("a"), target.join("original-a")).unwrap();
+    let limits = DirectoryInspectionLimits {
+        start_index: 0,
+        max_checks: 3,
+        max_component_opens: 4,
+    };
+    let check_unavailable = |report: DirectoryInspectionReport| {
+        assert_eq!(report.attempted_checks, 3);
+        assert_eq!(report.reserved_component_opens, 4);
+        assert!(matches!(
+            report.entries[0].destination,
+            DirectoryObservation::Unavailable(_)
+        ));
+        assert!(matches!(
+            report.entries[1].destination,
+            DirectoryObservation::Unavailable(_)
+        ));
+        assert_eq!(report.entries[2].destination, DirectoryObservation::Present);
+    };
+    check_unavailable(inspect_directory_report(&fixture, &journal, limits, false).unwrap());
+    fs::write(target.join("a"), b"wrong kind").unwrap();
+    check_unavailable(inspect_directory_report(&fixture, &journal, limits, false).unwrap());
+    assert_eq!(fs::read(target.join("a")).unwrap(), b"wrong kind");
+    fs::remove_file(target.join("a")).unwrap();
+    mkdir(&target.join("a")).unwrap();
+    let replacement = inspect_directory_report(&fixture, &journal, limits, false).unwrap();
+    // Present only observes current directory type, never historical identity.
+    assert_eq!(
+        replacement.entries[0].destination,
+        DirectoryObservation::Present
+    );
+    assert!(matches!(
+        replacement.entries[1].destination,
+        DirectoryObservation::Unavailable(_)
+    ));
+    assert!(target.join("original-a/deep").is_dir());
+    assert_eq!(journal.checkpoints().unwrap(), before);
+}
+
+#[test]
+fn directory_report_rejects_limits_cancellation_mapping_and_created_root_changes() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    let limits = DirectoryInspectionLimits {
+        start_index: 0,
+        max_checks: 3,
+        max_component_opens: 4,
+    };
+    assert_eq!(
+        inspect_directory_report(&fixture, &journal, limits, true),
+        Err(DirectoryInspectionError::Cancelled)
+    );
+    for invalid in [
+        DirectoryInspectionLimits {
+            max_checks: 129,
+            ..limits
+        },
+        DirectoryInspectionLimits {
+            start_index: 5,
+            ..limits
+        },
+    ] {
+        assert_eq!(
+            inspect_directory_report(&fixture, &journal, invalid, false),
+            Err(DirectoryInspectionError::InvalidLimits)
+        );
+    }
+    mkdir(&fixture.source.join("extra")).unwrap();
+    assert_eq!(
+        inspect_directory_report(&fixture, &journal, limits, false),
+        Err(DirectoryInspectionError::Roots(
+            RecoveryRootError::MappingMismatch
+        ))
+    );
+    fs::remove_dir(fixture.source.join("extra")).unwrap();
+    fs::rename(
+        fixture.target.join("copy"),
+        fixture.target.join("original-copy"),
+    )
+    .unwrap();
+    mkdir(&fixture.target.join("copy")).unwrap();
+    assert_eq!(
+        inspect_directory_report(&fixture, &journal, limits, false),
+        Err(DirectoryInspectionError::Roots(
+            RecoveryRootError::IdentityMismatch
+        ))
+    );
+    assert!(fixture.target.join("original-copy/a/deep").is_dir());
+}
+
+#[test]
+fn directory_report_skips_started_and_pending_checkpoints() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    drop(journal);
+    let path = fixture.root.join("directory-review.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM stage_binding", []).unwrap();
+    db.execute(
+        "UPDATE entry SET state=CASE ordinal WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 0 END,digest=NULL",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let journal = Journal::open(&path).unwrap();
+    let before = journal.checkpoints().unwrap();
+    let report = inspect_directory_report(
+        &fixture,
+        &journal,
+        DirectoryInspectionLimits {
+            start_index: 0,
+            max_checks: 4,
+            max_component_opens: 10,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.attempted_checks, 1);
+    assert_eq!(report.reserved_component_opens, 1);
+    assert_eq!(report.entries[0].destination, DirectoryObservation::Present);
+    assert_eq!(report.entries[1].checkpoint.state, CheckpointState::Started);
+    assert_eq!(report.entries[2].checkpoint.state, CheckpointState::Pending);
+    assert!(
+        report.entries[1..]
+            .iter()
+            .all(|row| row.destination == DirectoryObservation::NotRecorded)
+    );
+    assert!(fixture.target.join("copy/a/deep").is_dir());
+    assert!(fixture.target.join("copy/b").is_dir());
+    assert_eq!(journal.checkpoints().unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_report_refuses_symlinked_ancestor_and_preserves_outside_directory() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    let target = fixture.target.join("copy");
+    fs::rename(target.join("a"), fixture.root.join("outside")).unwrap();
+    symlink(fixture.root.join("outside"), target.join("a")).unwrap();
+    let report = inspect_directory_report(
+        &fixture,
+        &journal,
+        DirectoryInspectionLimits {
+            start_index: 0,
+            max_checks: 3,
+            max_component_opens: 4,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        report.entries[0].destination,
+        DirectoryObservation::Unavailable(_)
+    ));
+    assert!(matches!(
+        report.entries[1].destination,
+        DirectoryObservation::Unavailable(_)
+    ));
+    assert_eq!(report.entries[2].destination, DirectoryObservation::Present);
+    assert!(fs::symlink_metadata(target.join("a")).unwrap().is_symlink());
+    assert!(fixture.root.join("outside/deep").is_dir());
 }
