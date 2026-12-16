@@ -110,14 +110,16 @@ pub fn inspect_source_receipts(
     let marker = journal.session_marker().map_err(Error::Journal)?;
     let checkpoints = journal.checkpoints().map_err(Error::Journal)?;
     if checkpoints.len() != entries.len()
-        || checkpoints.iter().zip(entries).enumerate().any(
-            |(index, (checkpoint, entry))| {
+        || checkpoints
+            .iter()
+            .zip(entries)
+            .enumerate()
+            .any(|(index, (checkpoint, entry))| {
                 checkpoint.index != index
                     || checkpoint.kind != entry.kind
                     || (checkpoint.checksum.is_some()
                         != (checkpoint.state == CheckpointState::LocalVerified))
-            },
-        )
+            })
     {
         return Err(Error::Changed);
     }
