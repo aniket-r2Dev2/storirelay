@@ -17,6 +17,8 @@ pub mod destination_windows;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod directory;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod directory_reconciliation;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod interrupted_report;
 pub mod journal;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -44,6 +46,8 @@ pub mod recursive_copy;
 pub mod relative_path;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod root_identity;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod source_reconciliation;
 #[cfg(any(target_os = "macos", windows))]
 pub mod staging_recovery;
 pub mod transfer;
