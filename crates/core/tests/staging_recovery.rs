@@ -6,6 +6,10 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use storirelay_core::directory::DirectoryParent;
+use storirelay_core::interrupted_report::{
+    InspectionError, InspectionLimits, InterruptedReport, PublishedObservation, StageObservation,
+    inspect_interrupted_migration,
+};
 use storirelay_core::journal::{CheckpointState, Journal};
 use storirelay_core::local_copy::LocalSource;
 use storirelay_core::local_manifest::LocalManifest;
@@ -13,12 +17,13 @@ use storirelay_core::manifest::ManifestLimits;
 use storirelay_core::private_staging::{PrivateStaging, provision};
 use storirelay_core::provider::{OpaqueId, ProviderInstanceId};
 use storirelay_core::provider_io::DestinationName;
+use storirelay_core::recovery_roots::{AuthorizedRoot, RecoveryRoots};
 use storirelay_core::recursive_copy::{
     TreeTarget, execute_tree_journaled, execute_tree_journaled_with_session,
 };
 use storirelay_core::staging_recovery::{
-    BoundLeaseError, RecoveryError, RemnantInspectionError, RemnantObservation, SessionState,
-    acquire_bound_staging_lease, inventory,
+    BoundLeaseError, BoundStagingLease, RecoveryError, RemnantInspectionError, RemnantObservation,
+    SessionState, acquire_bound_staging_lease, inventory,
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -751,4 +756,147 @@ fn bound_remnant_scan_never_follows_link_to_original_stage() {
     );
     assert_eq!(fs::read(original).unwrap(), b"abc");
     assert!(fs::symlink_metadata(path.join(name)).unwrap().is_symlink());
+}
+
+fn inspect_report(
+    fixture: &Fixture,
+    journal: &Journal,
+    path: &Path,
+    lease: &BoundStagingLease,
+    limits: InspectionLimits,
+) -> Result<InterruptedReport, InspectionError> {
+    let source = open_directory(&fixture.source);
+    let destination = open_directory(&fixture.target);
+    let staging = open_directory(path);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &destination,
+            path: &fixture.target,
+        },
+        staging: Some(AuthorizedRoot {
+            handle: &staging,
+            path,
+        }),
+    };
+    inspect_interrupted_migration(
+        journal,
+        &DestinationName::new("copy").unwrap(),
+        &roots,
+        &fixture.manifest(),
+        limits,
+        &AtomicBool::new(false),
+        lease,
+    )
+}
+
+#[test]
+fn interrupted_report_combines_verified_receipt_and_unassociated_staging_names() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("file"), b"abc").unwrap();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let before = journal.checkpoints().unwrap();
+    drop(session);
+    remnant(&path, REMNANT, b"unknown");
+    let guard = acquire_bound_staging_lease(&journal, &parent(&path), &path).unwrap();
+    let limits = InspectionLimits {
+        receipt_start_index: 0,
+        receipt_checks: 1,
+        read_bytes: 4,
+        staging_entries: 2,
+    };
+    let report = inspect_report(&fixture, &journal, &path, &guard, limits).unwrap();
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].published, PublishedObservation::Match);
+    assert_eq!(
+        report.entries[0].stage,
+        StageObservation::Named(RemnantObservation::NotObserved)
+    );
+    assert_eq!(report.unassociated_staging_entries, Some(1));
+    assert_eq!(report.reserved_read_bytes, 4);
+    assert_eq!(
+        inspect_report(
+            &fixture,
+            &journal,
+            &path,
+            &guard,
+            InspectionLimits {
+                staging_entries: 1,
+                ..limits
+            }
+        ),
+        Err(InspectionError::Remnants(
+            RemnantInspectionError::LimitExceeded
+        ))
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(fs::read(path.join(REMNANT)).unwrap(), b"unknown");
+}
+
+#[test]
+fn interrupted_report_keeps_started_partial_and_pending_entries_unresolved() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("a"), b"abc").unwrap();
+    fs::write(fixture.source.join("b"), b"def").unwrap();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let bindings = journal.stage_bindings().unwrap();
+    let stage = path.join(bindings[0].stage.name().unwrap());
+    drop(session);
+    drop(journal);
+    let db_path = fixture.root.join("job.sqlite");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute("DELETE FROM stage_binding WHERE ordinal=1", [])
+        .unwrap();
+    db.execute(
+        "UPDATE entry SET state=CASE ordinal WHEN 0 THEN 1 ELSE 0 END,digest=NULL",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    fs::rename(fixture.target.join("copy/a"), &stage).unwrap();
+    fs::write(&stage, b"a").unwrap();
+    // A pending entry may have a destination name; never adopt it.
+    let journal = Journal::open(&db_path).unwrap();
+    let before = journal.checkpoints().unwrap();
+    let guard = acquire_bound_staging_lease(&journal, &parent(&path), &path).unwrap();
+    let report = inspect_report(
+        &fixture,
+        &journal,
+        &path,
+        &guard,
+        InspectionLimits {
+            receipt_start_index: 0,
+            receipt_checks: 2,
+            read_bytes: 8,
+            staging_entries: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.attempted_receipts, 0);
+    assert_eq!(report.reserved_read_bytes, 0);
+    assert_eq!(report.entries[0].checkpoint.state, CheckpointState::Started);
+    assert_eq!(
+        report.entries[0].published,
+        PublishedObservation::NotVerified
+    );
+    assert_eq!(
+        report.entries[0].stage,
+        StageObservation::Named(RemnantObservation::IdentityMatch { bytes: 1 })
+    );
+    assert_eq!(report.entries[1].checkpoint.state, CheckpointState::Pending);
+    assert_eq!(
+        report.entries[1].published,
+        PublishedObservation::NotVerified
+    );
+    assert_eq!(report.entries[1].stage, StageObservation::NoAssociation);
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(fs::read(stage).unwrap(), b"a");
+    assert_eq!(fs::read(fixture.target.join("copy/b")).unwrap(), b"def");
 }

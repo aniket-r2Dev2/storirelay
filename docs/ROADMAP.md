@@ -46,6 +46,7 @@ Versions are sequencing, not dates. Every milestone needs tests and review; unch
 - [x] Advisory single-entry published receipt inspection: compare historical stage and destination-parent identity, exact bytes and SHA-256 through checked native readers with cancellation and byte limits; skip nonverified entries.
 - [x] Bounded read-only named stage reconciliation under the held journal-bound marker lease on macOS and Windows; report per-entry native identity observations, historical checkpoint state and unassociated names; refuse ambiguity and preserve all files.
 - [x] Bounded job-wide published receipt audit with aggregate entry and recorded-byte preflight, ordered native receipt inspection, indexed failure, cancellation, and final journal/root rechecks; nonverified entries remain unadopted.
+- [x] Unified advisory interrupted migration report over created native-bound roots and reviewed metadata, with held marker lease on named-stage platforms, per-entry checkpoint/receipt/remnant evidence, shared receipt budgets and explicit deferred results.
 - [ ] Platform reauthorization and bookmark persistence across restart, assess native ID reuse and volume identity, durable session ownership, receipt-to-stage reconciliation, crash cleanup and Windows namespace durability review.
 
 ## 0.3 Google Drive to iCloud MVP

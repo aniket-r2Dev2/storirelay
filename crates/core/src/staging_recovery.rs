@@ -200,7 +200,7 @@ pub enum RemnantInspectionError {
 }
 
 impl BoundStagingLease {
-    fn recheck(&self, journal: &Journal) -> Result<(), BoundLeaseError> {
+    pub(crate) fn recheck(&self, journal: &Journal) -> Result<(), BoundLeaseError> {
         if journal.root_evidence().map_err(BoundLeaseError::Journal)? != Some(self.root)
             || journal.session_marker().map_err(BoundLeaseError::Journal)? != Some(self.marker)
             || journal

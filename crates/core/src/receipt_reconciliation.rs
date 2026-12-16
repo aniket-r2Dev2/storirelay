@@ -93,7 +93,7 @@ pub fn inspect_published_receipt(
 }
 
 /// Inspect one historical association without rereading the full journal.
-fn inspect_bound_receipt(
+pub(crate) fn inspect_bound_receipt(
     folder: &DestinationName,
     roots: &RecoveryRoots<'_>,
     entry: &ManifestEntry,
@@ -109,7 +109,10 @@ fn inspect_bound_receipt(
     let ManifestKind::File { bytes } = checkpoint.kind else {
         return Err(Error::InvalidEntry);
     };
-    if entry.kind != checkpoint.kind || checkpoint.index != binding.index {
+    if checkpoint.state != CheckpointState::LocalVerified
+        || entry.kind != checkpoint.kind
+        || checkpoint.index != binding.index
+    {
         return Err(Error::InvalidEntry);
     }
     let sha256 = checkpoint.checksum.ok_or(Error::InvalidEntry)?;
