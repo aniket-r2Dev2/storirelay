@@ -1872,9 +1872,18 @@ fn directory_report_preserves_ordinals_and_bounds_component_reservations() {
     .unwrap();
     assert_eq!(limited.attempted_checks, 1);
     assert_eq!(limited.reserved_component_opens, 2);
-    assert_eq!(limited.entries[0].destination, DirectoryObservation::Deferred);
-    assert_eq!(limited.entries[1].destination, DirectoryObservation::Present);
-    assert_eq!(limited.entries[2].destination, DirectoryObservation::Deferred);
+    assert_eq!(
+        limited.entries[0].destination,
+        DirectoryObservation::Deferred
+    );
+    assert_eq!(
+        limited.entries[1].destination,
+        DirectoryObservation::Present
+    );
+    assert_eq!(
+        limited.entries[2].destination,
+        DirectoryObservation::Deferred
+    );
     let shallow = inspect_directory_report(
         &fixture,
         &journal,
@@ -1888,8 +1897,14 @@ fn directory_report_preserves_ordinals_and_bounds_component_reservations() {
     .unwrap();
     assert_eq!(shallow.attempted_checks, 1);
     assert_eq!(shallow.reserved_component_opens, 1);
-    assert_eq!(shallow.entries[1].destination, DirectoryObservation::Deferred);
-    assert_eq!(shallow.entries[2].destination, DirectoryObservation::Present);
+    assert_eq!(
+        shallow.entries[1].destination,
+        DirectoryObservation::Deferred
+    );
+    assert_eq!(
+        shallow.entries[2].destination,
+        DirectoryObservation::Present
+    );
     let zero = inspect_directory_report(
         &fixture,
         &journal,

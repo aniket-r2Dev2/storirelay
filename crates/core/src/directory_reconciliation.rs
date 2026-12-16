@@ -128,7 +128,8 @@ pub fn inspect_directory_checkpoints(
     {
         return Err(Error::Changed);
     }
-    let root = open_child_directory(roots.destination_parent.handle, folder).map_err(Error::Root)?;
+    let root =
+        open_child_directory(roots.destination_parent.handle, folder).map_err(Error::Root)?;
     if Some(directory_evidence(&root).map_err(Error::Root)?) != evidence.created {
         return Err(Error::Changed);
     }
