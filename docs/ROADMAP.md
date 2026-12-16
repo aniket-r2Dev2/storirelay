@@ -48,6 +48,7 @@ Versions are sequencing, not dates. Every milestone needs tests and review; unch
 - [x] Bounded job-wide published receipt audit with aggregate entry and recorded-byte preflight, ordered native receipt inspection, indexed failure, cancellation, and final journal/root rechecks; nonverified entries remain unadopted.
 - [x] Unified advisory interrupted migration report over created native-bound roots and reviewed metadata, with held marker lease on named-stage platforms, per-entry checkpoint/receipt/remnant evidence, shared receipt budgets and explicit deferred results.
 - [x] Advisory recovery review findings over structurally consistent interrupted reports: distinguish unresolved checkpoints, unchecked directories, deferred/mismatched receipts and staging anomalies without granting recovery eligibility.
+- [x] Bounded advisory source-content receipt inspection across reviewed local roots using native checked readers, exact SHA-256 comparison, explicit deferred/nonverified observations, shared byte budget, and no recovery mutation.
 - [ ] Platform reauthorization and bookmark persistence across restart, assess native ID reuse and volume identity, durable session ownership, receipt-to-stage reconciliation, crash cleanup and Windows namespace durability review.
 
 ## 0.3 Google Drive to iCloud MVP

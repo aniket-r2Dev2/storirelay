@@ -30,6 +30,10 @@ use storirelay_core::recursive_copy::{
     execute_tree_journaled,
 };
 use storirelay_core::root_identity::{RootError, directory_evidence};
+use storirelay_core::source_reconciliation::{
+    SourceInspectionError, SourceInspectionLimits, SourceInspectionReport, SourceObservation,
+    inspect_source_receipts,
+};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -1520,4 +1524,249 @@ fn interrupted_report_bounds_empty_receipts_and_continues_after_file_failure() {
     );
     assert_eq!(journal.checkpoints().unwrap(), before);
     assert_eq!(fs::read(fixture.target.join("copy/c")).unwrap(), b"xyz");
+}
+
+fn inspect_source_report(
+    fixture: &Fixture,
+    journal: &Journal,
+    reviewed: &LocalManifest,
+    limits: SourceInspectionLimits,
+    cancelled: bool,
+) -> Result<SourceInspectionReport, SourceInspectionError> {
+    let source = open_directory(&fixture.source);
+    let parent = open_directory(&fixture.target);
+    #[cfg(any(target_os = "macos", windows))]
+    let staging = open_directory(&fixture.staging);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &parent,
+            path: &fixture.target,
+        },
+        #[cfg(target_os = "linux")]
+        staging: None,
+        #[cfg(any(target_os = "macos", windows))]
+        staging: Some(AuthorizedRoot {
+            handle: &staging,
+            path: &fixture.staging,
+        }),
+    };
+    inspect_source_receipts(
+        journal,
+        &DestinationName::new("copy").unwrap(),
+        &roots,
+        reviewed,
+        limits,
+        &AtomicBool::new(cancelled),
+    )
+}
+
+#[test]
+fn source_receipt_report_detects_same_size_edit_independently_of_destination() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("a"), b"abc").unwrap();
+    mkdir(&fixture.source.join("b")).unwrap();
+    fs::write(fixture.source.join("b/file"), b"def").unwrap();
+    fs::write(fixture.source.join("c"), []).unwrap();
+    let manifest = fixture.manifest();
+    let path = fixture.root.join("source-review.sqlite");
+    let mut journal = Journal::create(
+        &path,
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .unwrap()
+            .stopped,
+        None
+    );
+    drop(journal);
+    let journal = Journal::open(&path).unwrap();
+    let before = journal.checkpoints().unwrap();
+    let bindings = journal.stage_bindings().unwrap();
+    fs::write(fixture.source.join("a"), b"xyz").unwrap();
+    let reviewed = fixture.manifest_in("source-review");
+    let limits = SourceInspectionLimits {
+        start_index: 0,
+        max_checks: 3,
+        read_bytes: 9,
+    };
+    let report = inspect_source_report(&fixture, &journal, &reviewed, limits, false).unwrap();
+    assert_eq!(report.attempted_checks, 3);
+    assert_eq!(report.reserved_read_bytes, 9);
+    assert_eq!(report.entries.len(), 4);
+    assert_eq!(
+        report.entries[0].source,
+        SourceObservation::MismatchOrUnavailable(PublicationError::ChecksumMismatch)
+    );
+    assert_eq!(report.entries[1].source, SourceObservation::NotVerified);
+    assert_eq!(report.entries[2].source, SourceObservation::Match);
+    assert_eq!(report.entries[3].source, SourceObservation::Match);
+    assert_eq!(
+        inspect_receipt(&fixture, &journal, 0, 3, false),
+        Ok(ReceiptObservation::Match)
+    );
+    let limited = inspect_source_report(
+        &fixture,
+        &journal,
+        &reviewed,
+        SourceInspectionLimits {
+            start_index: 1,
+            max_checks: 1,
+            read_bytes: 4,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(limited.attempted_checks, 1);
+    assert_eq!(limited.reserved_read_bytes, 4);
+    assert_eq!(limited.entries[0].source, SourceObservation::Deferred);
+    assert_eq!(limited.entries[2].source, SourceObservation::Match);
+    assert_eq!(limited.entries[3].source, SourceObservation::Deferred);
+    let empty = inspect_source_report(
+        &fixture,
+        &journal,
+        &reviewed,
+        SourceInspectionLimits {
+            read_bytes: 1,
+            ..limits
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(empty.attempted_checks, 1);
+    assert_eq!(empty.reserved_read_bytes, 1);
+    assert_eq!(empty.entries[0].source, SourceObservation::Deferred);
+    assert_eq!(empty.entries[2].source, SourceObservation::Deferred);
+    assert_eq!(empty.entries[3].source, SourceObservation::Match);
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+    assert_eq!(fs::read(fixture.source.join("a")).unwrap(), b"xyz");
+    assert_eq!(fs::read(fixture.target.join("copy/a")).unwrap(), b"abc");
+}
+
+#[test]
+fn source_receipt_report_rejects_limits_cancellation_and_mapping_change() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let reviewed = fixture.manifest_in("source-review");
+    let before = journal.checkpoints().unwrap();
+    let limits = SourceInspectionLimits {
+        start_index: 0,
+        max_checks: 1,
+        read_bytes: 4,
+    };
+    assert_eq!(
+        inspect_source_report(&fixture, &journal, &reviewed, limits, true),
+        Err(SourceInspectionError::Cancelled)
+    );
+    for invalid in [
+        SourceInspectionLimits {
+            max_checks: 129,
+            ..limits
+        },
+        SourceInspectionLimits {
+            start_index: 2,
+            ..limits
+        },
+    ] {
+        assert_eq!(
+            inspect_source_report(&fixture, &journal, &reviewed, invalid, false),
+            Err(SourceInspectionError::InvalidLimits)
+        );
+    }
+    fs::write(fixture.source.join("file"), b"longer").unwrap();
+    let stale = inspect_source_report(&fixture, &journal, &reviewed, limits, false).unwrap();
+    assert_eq!(
+        stale.entries[0].source,
+        SourceObservation::MismatchOrUnavailable(PublicationError::SizeMismatch)
+    );
+    assert_eq!(stale.reserved_read_bytes, 4);
+    assert_eq!(
+        inspect_source_report(
+            &fixture,
+            &journal,
+            &fixture.manifest_in("changed-review"),
+            limits,
+            false,
+        ),
+        Err(SourceInspectionError::Roots(
+            RecoveryRootError::MappingMismatch
+        ))
+    );
+    fs::remove_file(fixture.source.join("file")).unwrap();
+    let missing = inspect_source_report(&fixture, &journal, &reviewed, limits, false).unwrap();
+    assert_eq!(
+        missing.entries[0].source,
+        SourceObservation::MismatchOrUnavailable(PublicationError::Open(ProviderError::NotFound))
+    );
+    assert_eq!(missing.reserved_read_bytes, 4);
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(fs::read(fixture.target.join("copy/file")).unwrap(), b"abc");
+}
+
+#[test]
+fn source_receipt_report_does_not_open_uncertain_or_pending_files() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("a"), b"abc").unwrap();
+    fs::write(fixture.source.join("b"), b"def").unwrap();
+    let manifest = fixture.manifest();
+    let path = fixture.root.join("uncertain-source.sqlite");
+    let mut journal = Journal::create(
+        &path,
+        manifest.manifest(),
+        &DestinationName::new("copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        fixture
+            .execute_with_journal(&manifest, false, Some(&mut journal))
+            .unwrap()
+            .stopped,
+        None
+    );
+    drop(journal);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM stage_binding WHERE ordinal=1", [])
+        .unwrap();
+    db.execute(
+        "UPDATE entry SET state=CASE ordinal WHEN 0 THEN 1 ELSE 0 END,digest=NULL",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let journal = Journal::open(&path).unwrap();
+    let before = journal.checkpoints().unwrap();
+    let reviewed = fixture.manifest_in("source-review");
+    let report = inspect_source_report(
+        &fixture,
+        &journal,
+        &reviewed,
+        SourceInspectionLimits {
+            start_index: 0,
+            max_checks: 2,
+            read_bytes: 8,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.attempted_checks, 0);
+    assert_eq!(report.reserved_read_bytes, 0);
+    assert_eq!(report.entries[0].checkpoint.state, CheckpointState::Started);
+    assert_eq!(report.entries[1].checkpoint.state, CheckpointState::Pending);
+    assert!(
+        report
+            .entries
+            .iter()
+            .all(|row| row.source == SourceObservation::NotVerified)
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(fs::read(fixture.source.join("a")).unwrap(), b"abc");
+    assert_eq!(fs::read(fixture.target.join("copy/b")).unwrap(), b"def");
 }

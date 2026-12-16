@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Inspect historical verified source content against receipt lengths and SHA-256 with bounded read-only observations, including same-size source mutations.
 - Classify unresolved inspection report observations for advisory recovery review; never grant recovery execution authority.
 - Combine historical checkpoints, published receipt observations and named remnant observations in a bounded read-only interrupted migration report.
 - Audit verified published receipts across a bounded reviewed job with aggregate budgets, indexed failures and no recovery mutations.
