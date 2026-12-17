@@ -4,6 +4,10 @@ use std::fs::{self, File};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use storirelay_core::destination_namespace::{
+    NamespaceDirectoryState, NamespaceError, NamespaceLimits, NamespaceObservation,
+    NamespaceReport, inspect_destination_namespace,
+};
 use storirelay_core::directory::{DirectoryError, DirectoryParent};
 use storirelay_core::directory_reconciliation::{
     DirectoryInspectionError, DirectoryInspectionLimits, DirectoryInspectionReport,
@@ -2096,4 +2100,365 @@ fn directory_report_refuses_symlinked_ancestor_and_preserves_outside_directory()
     assert_eq!(report.entries[2].destination, DirectoryObservation::Present);
     assert!(fs::symlink_metadata(target.join("a")).unwrap().is_symlink());
     assert!(fixture.root.join("outside/deep").is_dir());
+}
+
+fn namespace_report(
+    fixture: &Fixture,
+    journal: &Journal,
+    limits: NamespaceLimits,
+    cancelled: bool,
+) -> Result<NamespaceReport, NamespaceError> {
+    let source = open_directory(&fixture.source);
+    let parent = open_directory(&fixture.target);
+    #[cfg(any(target_os = "macos", windows))]
+    let staging = open_directory(&fixture.staging);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &parent,
+            path: &fixture.target,
+        },
+        #[cfg(target_os = "linux")]
+        staging: None,
+        #[cfg(any(target_os = "macos", windows))]
+        staging: Some(AuthorizedRoot {
+            handle: &staging,
+            path: &fixture.staging,
+        }),
+    };
+    inspect_destination_namespace(
+        journal,
+        &DestinationName::new("copy").unwrap(),
+        &roots,
+        &fixture.manifest_in("namespace-review"),
+        limits,
+        &AtomicBool::new(cancelled),
+    )
+}
+
+#[test]
+fn namespace_inventory_counts_unknown_names_but_does_not_descend_into_them() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    let before = journal.checkpoints().unwrap();
+    let bindings = journal.stage_bindings().unwrap();
+    let target = fixture.target.join("copy");
+    fs::write(target.join("unknown"), b"keep").unwrap();
+    fs::write(target.join("a/extra"), b"extra").unwrap();
+    mkdir(&target.join("b/new-folder")).unwrap();
+    fs::write(target.join("b/new-folder/nested"), b"unread").unwrap();
+    let report = namespace_report(
+        &fixture,
+        &journal,
+        NamespaceLimits {
+            max_directories: 4,
+            max_entries: 7,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.observed_names, 7);
+    assert_eq!(report.entries.len(), 4);
+    assert_eq!(report.directories.len(), 4);
+    assert_eq!(
+        report
+            .entries
+            .iter()
+            .map(|row| row.observation)
+            .collect::<Vec<_>>(),
+        vec![
+            NamespaceObservation::DirectoryPresent,
+            NamespaceObservation::DirectoryPresent,
+            NamespaceObservation::DirectoryPresent,
+            NamespaceObservation::FilePresent,
+        ]
+    );
+    assert_eq!(
+        report
+            .directories
+            .iter()
+            .map(|row| (row.parent_index, row.state, row.unexpected_names))
+            .collect::<Vec<_>>(),
+        vec![
+            (None, NamespaceDirectoryState::Scanned, 1),
+            (Some(0), NamespaceDirectoryState::Scanned, 1),
+            (Some(1), NamespaceDirectoryState::Scanned, 0),
+            (Some(2), NamespaceDirectoryState::Scanned, 1),
+        ]
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+    assert_eq!(fs::read(target.join("unknown")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(target.join("b/new-folder/nested")).unwrap(),
+        b"unread"
+    );
+}
+
+#[test]
+fn namespace_inventory_distinguishes_exact_names_from_case_equivalent_aliases() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    let target = fixture.target.join("copy");
+    // Two-step rename works on case-insensitive filesystems too.
+    fs::rename(target.join("a"), target.join("tmp-a")).unwrap();
+    fs::rename(target.join("tmp-a"), target.join("A")).unwrap();
+    fs::rename(target.join("c"), target.join("tmp-c")).unwrap();
+    fs::rename(target.join("tmp-c"), target.join("C")).unwrap();
+    let report = namespace_report(
+        &fixture,
+        &journal,
+        NamespaceLimits {
+            max_directories: 4,
+            max_entries: 3,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.observed_names, 3);
+    assert_eq!(report.directories[0].unexpected_names, 2);
+    assert_eq!(report.directories[0].equivalent_names, 2);
+    assert_eq!(report.entries[0].observation, NamespaceObservation::Missing);
+    assert_eq!(report.entries[0].equivalent_names, 1);
+    assert_eq!(report.entries[3].observation, NamespaceObservation::Missing);
+    assert_eq!(report.entries[3].equivalent_names, 1);
+    assert_eq!(
+        report.entries[1].observation,
+        NamespaceObservation::ParentNotScanned
+    );
+    assert_eq!(
+        report.directories[1].state,
+        NamespaceDirectoryState::NotPresentDirectory
+    );
+    assert_eq!(
+        report.directories[2].state,
+        NamespaceDirectoryState::ParentNotScanned
+    );
+    assert!(target.join("A/deep").is_dir());
+    assert_eq!(fs::read(target.join("C")).unwrap(), b"abc");
+}
+
+#[test]
+fn namespace_inventory_distinguishes_missing_wrong_kind_and_unscanned_parents() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    let target = fixture.target.join("copy");
+    fs::rename(target.join("a"), fixture.root.join("outside-a")).unwrap();
+    fs::write(target.join("a"), b"wrong type").unwrap();
+    fs::remove_file(target.join("c")).unwrap();
+    let report = namespace_report(
+        &fixture,
+        &journal,
+        NamespaceLimits {
+            max_directories: 4,
+            max_entries: 2,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.observed_names, 2);
+    assert_eq!(
+        report.entries[0].observation,
+        NamespaceObservation::WrongKind
+    );
+    assert_eq!(
+        report.entries[1].observation,
+        NamespaceObservation::ParentNotScanned
+    );
+    assert_eq!(
+        report.entries[2].observation,
+        NamespaceObservation::DirectoryPresent
+    );
+    assert_eq!(report.entries[3].observation, NamespaceObservation::Missing);
+    assert_eq!(
+        report.directories[1].state,
+        NamespaceDirectoryState::NotPresentDirectory
+    );
+    assert_eq!(
+        report.directories[3].state,
+        NamespaceDirectoryState::Scanned
+    );
+    assert!(fixture.root.join("outside-a/deep").is_dir());
+    assert_eq!(fs::read(target.join("a")).unwrap(), b"wrong type");
+}
+
+#[test]
+fn namespace_inventory_preflights_limits_and_aborts_partial_or_cancelled_scan() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    let before = journal.checkpoints().unwrap();
+    let limits = NamespaceLimits {
+        max_directories: 4,
+        max_entries: 4,
+    };
+    assert_eq!(
+        namespace_report(&fixture, &journal, limits, true),
+        Err(NamespaceError::Cancelled)
+    );
+    assert_eq!(
+        namespace_report(
+            &fixture,
+            &journal,
+            NamespaceLimits {
+                max_directories: 3,
+                ..limits
+            },
+            false,
+        ),
+        Err(NamespaceError::DirectoryLimit)
+    );
+    assert_eq!(
+        namespace_report(
+            &fixture,
+            &journal,
+            NamespaceLimits {
+                max_entries: 3,
+                ..limits
+            },
+            false,
+        ),
+        Err(NamespaceError::EntryLimit)
+    );
+    for invalid in [
+        NamespaceLimits {
+            max_directories: 0,
+            ..limits
+        },
+        NamespaceLimits {
+            max_entries: 100_001,
+            ..limits
+        },
+    ] {
+        assert_eq!(
+            namespace_report(&fixture, &journal, invalid, false),
+            Err(NamespaceError::InvalidLimits)
+        );
+    }
+    assert_eq!(
+        namespace_report(&fixture, &journal, limits, false)
+            .unwrap()
+            .observed_names,
+        4
+    );
+    mkdir(&fixture.source.join("extra")).unwrap();
+    assert_eq!(
+        namespace_report(&fixture, &journal, limits, false),
+        Err(NamespaceError::Roots(RecoveryRootError::MappingMismatch))
+    );
+    fs::remove_dir(fixture.source.join("extra")).unwrap();
+    fs::rename(
+        fixture.target.join("copy"),
+        fixture.target.join("original-copy"),
+    )
+    .unwrap();
+    mkdir(&fixture.target.join("copy")).unwrap();
+    assert_eq!(
+        namespace_report(&fixture, &journal, limits, false),
+        Err(NamespaceError::Roots(RecoveryRootError::IdentityMismatch))
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert!(fixture.target.join("original-copy/a/deep").is_dir());
+}
+
+#[test]
+fn namespace_inventory_never_traverses_started_or_pending_directory_checkpoints() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    drop(journal);
+    let path = fixture.root.join("directory-review.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM stage_binding", []).unwrap();
+    db.execute(
+        "UPDATE entry SET state=CASE ordinal WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 0 END,digest=NULL",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let journal = Journal::open(&path).unwrap();
+    let before = journal.checkpoints().unwrap();
+    let target = fixture.target.join("copy");
+    fs::write(target.join("a/deep/unknown"), b"preserve").unwrap();
+    fs::write(target.join("b/unknown"), b"preserve").unwrap();
+    let report = namespace_report(
+        &fixture,
+        &journal,
+        NamespaceLimits {
+            max_directories: 2,
+            max_entries: 4,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.observed_names, 4);
+    assert_eq!(
+        report.directories[1].state,
+        NamespaceDirectoryState::Scanned
+    );
+    assert_eq!(
+        report.directories[2].state,
+        NamespaceDirectoryState::NotRecorded
+    );
+    assert_eq!(
+        report.directories[3].state,
+        NamespaceDirectoryState::NotRecorded
+    );
+    assert_eq!(report.entries[1].checkpoint.state, CheckpointState::Started);
+    assert_eq!(
+        report.entries[1].observation,
+        NamespaceObservation::DirectoryPresent
+    );
+    assert_eq!(report.entries[3].checkpoint.state, CheckpointState::Pending);
+    assert_eq!(
+        report.entries[3].observation,
+        NamespaceObservation::FilePresent
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(fs::read(target.join("b/unknown")).unwrap(), b"preserve");
+}
+
+#[cfg(unix)]
+#[test]
+fn namespace_inventory_does_not_follow_links_or_open_non_utf8_unknown_names() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    let target = fixture.target.join("copy");
+    fs::rename(target.join("a"), fixture.root.join("outside")).unwrap();
+    symlink(fixture.root.join("outside"), target.join("a")).unwrap();
+    // APFS may reject invalid UTF-8 filenames; a portable-policy rejected
+    // name gives the same classification there without relying on raw bytes.
+    #[cfg(target_os = "linux")]
+    let unknown = OsString::from_vec(vec![b'x', 0xff]);
+    #[cfg(target_os = "macos")]
+    let unknown = OsString::from_vec(b"unclassified~name".to_vec());
+    fs::write(target.join(&unknown), b"unknown").unwrap();
+    let report = namespace_report(
+        &fixture,
+        &journal,
+        NamespaceLimits {
+            max_directories: 4,
+            max_entries: 4,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.observed_names, 4);
+    assert_eq!(
+        report.entries[0].observation,
+        NamespaceObservation::Unsupported
+    );
+    assert_eq!(
+        report.entries[1].observation,
+        NamespaceObservation::ParentNotScanned
+    );
+    assert_eq!(report.directories[0].unexpected_names, 1);
+    assert_eq!(report.directories[0].unclassifiable_names, 1);
+    assert!(fs::symlink_metadata(target.join("a")).unwrap().is_symlink());
+    assert!(fixture.root.join("outside/deep").is_dir());
+    assert_eq!(fs::read(target.join(&unknown)).unwrap(), b"unknown");
 }

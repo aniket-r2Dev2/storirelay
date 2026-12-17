@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Inventory the destination root and recorded directory namespaces with bounded name and type observations, explicit unexpected/equivalent names and no traversal of unresolved or unknown directories.
 - Observe recorded destination directory paths with bounded native handle-relative lookup, explicit unavailable and deferred observations, and no recovery mutations.
 - Inspect historical verified source content against receipt lengths and SHA-256 with bounded read-only observations, including same-size source mutations.
 - Classify unresolved inspection report observations for advisory recovery review; never grant recovery execution authority.
