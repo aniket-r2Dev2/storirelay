@@ -323,7 +323,13 @@ pub fn inspect_destination_namespace(
         cancel,
     };
     let mut summary = NamespaceDirectoryInspection::new(None, State::ParentNotScanned);
-    context.scan(&root_witness, &root, &children[0], &mut report, &mut summary)?;
+    context.scan(
+        &root_witness,
+        &root,
+        &children[0],
+        &mut report,
+        &mut summary,
+    )?;
     report.directories.push(summary);
     for (index, entry) in entries.iter().enumerate() {
         check_cancel(cancel)?;

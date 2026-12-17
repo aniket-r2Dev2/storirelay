@@ -5,8 +5,8 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use storirelay_core::destination_namespace::{
-    NamespaceDirectoryState, NamespaceError, NamespaceLimits, NamespaceObservation, NamespaceReport,
-    inspect_destination_namespace,
+    NamespaceDirectoryState, NamespaceError, NamespaceLimits, NamespaceObservation,
+    NamespaceReport, inspect_destination_namespace,
 };
 use storirelay_core::directory::{DirectoryError, DirectoryParent};
 use storirelay_core::directory_reconciliation::{
@@ -2260,7 +2260,10 @@ fn namespace_inventory_distinguishes_missing_wrong_kind_and_unscanned_parents() 
     )
     .unwrap();
     assert_eq!(report.observed_names, 2);
-    assert_eq!(report.entries[0].observation, NamespaceObservation::WrongKind);
+    assert_eq!(
+        report.entries[0].observation,
+        NamespaceObservation::WrongKind
+    );
     assert_eq!(
         report.entries[1].observation,
         NamespaceObservation::ParentNotScanned
@@ -2274,7 +2277,10 @@ fn namespace_inventory_distinguishes_missing_wrong_kind_and_unscanned_parents() 
         report.directories[1].state,
         NamespaceDirectoryState::NotPresentDirectory
     );
-    assert_eq!(report.directories[3].state, NamespaceDirectoryState::Scanned);
+    assert_eq!(
+        report.directories[3].state,
+        NamespaceDirectoryState::Scanned
+    );
     assert!(fixture.root.join("outside-a/deep").is_dir());
     assert_eq!(fs::read(target.join("a")).unwrap(), b"wrong type");
 }
@@ -2387,7 +2393,10 @@ fn namespace_inventory_never_traverses_started_or_pending_directory_checkpoints(
     )
     .unwrap();
     assert_eq!(report.observed_names, 4);
-    assert_eq!(report.directories[1].state, NamespaceDirectoryState::Scanned);
+    assert_eq!(
+        report.directories[1].state,
+        NamespaceDirectoryState::Scanned
+    );
     assert_eq!(
         report.directories[2].state,
         NamespaceDirectoryState::NotRecorded
