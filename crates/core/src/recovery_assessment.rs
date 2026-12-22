@@ -247,19 +247,13 @@ pub fn inspect_recovery_assessment(
     let checkpoints = journal.checkpoints().map_err(Error::Journal)?;
     let bindings = journal.stage_bindings().map_err(Error::Journal)?;
 
-    let namespace = inspect_destination_namespace(
-        journal,
-        folder,
-        roots,
-        reviewed,
-        limits.namespace,
-        cancel,
-    )
-    .map_err(|error| match error {
-        NamespaceError::Cancelled => Error::Cancelled,
-        NamespaceError::Changed => Error::Changed,
-        other => Error::Namespace(other),
-    })?;
+    let namespace =
+        inspect_destination_namespace(journal, folder, roots, reviewed, limits.namespace, cancel)
+            .map_err(|error| match error {
+                NamespaceError::Cancelled => Error::Cancelled,
+                NamespaceError::Changed => Error::Changed,
+                other => Error::Namespace(other),
+            })?;
     let interrupted = inspect_interrupted_migration(
         journal,
         folder,
@@ -277,10 +271,10 @@ pub fn inspect_recovery_assessment(
     })?;
     let source = inspect_source_receipts(journal, folder, roots, reviewed, limits.source, cancel)
         .map_err(|error| match error {
-            SourceInspectionError::Cancelled => Error::Cancelled,
-            SourceInspectionError::Changed => Error::Changed,
-            other => Error::Source(other),
-        })?;
+        SourceInspectionError::Cancelled => Error::Cancelled,
+        SourceInspectionError::Changed => Error::Changed,
+        other => Error::Source(other),
+    })?;
     if !interrupted
         .entries
         .iter()
