@@ -266,11 +266,15 @@ mod tests {
                 assert_eq!(required.common, COMMON);
                 assert!(required.platform.contains(&relevant));
                 assert_eq!(
-                    required.platform.contains(&Need::NamedStageSessionContinuity),
+                    required
+                        .platform
+                        .contains(&Need::NamedStageSessionContinuity),
                     named
                 );
                 assert_eq!(
-                    required.platform.contains(&Need::WindowsNamespaceDurability),
+                    required
+                        .platform
+                        .contains(&Need::WindowsNamespaceDurability),
                     platform == RecoveryPlatform::Windows
                 );
                 assert!(!required.action.is_empty());
