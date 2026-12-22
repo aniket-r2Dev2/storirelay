@@ -2670,3 +2670,39 @@ fn assessment_does_not_adopt_present_started_or_pending_names() {
     assert_eq!(journal.checkpoints().unwrap(), before);
     assert_eq!(fs::read(fixture.target.join("copy/c")).unwrap(), b"abc");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn clean_assessment_cannot_authorize_any_recovery_mutation() {
+    use storirelay_core::recovery_policy::{
+        RecoveryDenialReason, RecoveryIntent, authorize_recovery,
+    };
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let checkpoints = journal.checkpoints().unwrap();
+    let bindings = journal.stage_bindings().unwrap();
+    let roots = journal.root_evidence().unwrap();
+    let report = inspect_assessment(&fixture, &journal, assessment_limits(), false).unwrap();
+    assert!(report.findings.is_empty());
+    assert_eq!(report.matching_file_pairs, 1);
+    for intent in [
+        RecoveryIntent::ResumeJob,
+        RecoveryIntent::RetryInterruptedEntry,
+        RecoveryIntent::AdoptPublishedEntry,
+    ] {
+        assert!(matches!(
+            authorize_recovery(intent).unwrap_err().reason,
+            RecoveryDenialReason::RequirementsUnimplemented(_)
+        ));
+    }
+    assert_eq!(
+        authorize_recovery(RecoveryIntent::RemoveNamedStage)
+            .unwrap_err()
+            .reason,
+        RecoveryDenialReason::NamedStageUnavailable
+    );
+    assert_eq!(journal.checkpoints().unwrap(), checkpoints);
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+    assert_eq!(journal.root_evidence().unwrap(), roots);
+    assert_eq!(fs::read(fixture.target.join("copy/file")).unwrap(), b"abc");
+}

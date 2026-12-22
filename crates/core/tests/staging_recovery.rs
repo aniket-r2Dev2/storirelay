@@ -975,6 +975,21 @@ fn assessment_rechecks_named_stage_source_and_destination_on_every_invocation() 
     assert_eq!(clean.matching_file_pairs, 1);
     assert_eq!(clean.reserved_read_bytes, 8);
     assert_eq!(clean.interrupted.unassociated_staging_entries, Some(0));
+    // Even clean observations with a live bound lease cannot authorize mutation.
+    use storirelay_core::recovery_policy::{
+        RecoveryDenialReason, RecoveryIntent, authorize_recovery,
+    };
+    for intent in [
+        RecoveryIntent::ResumeJob,
+        RecoveryIntent::RetryInterruptedEntry,
+        RecoveryIntent::AdoptPublishedEntry,
+        RecoveryIntent::RemoveNamedStage,
+    ] {
+        assert!(matches!(
+            authorize_recovery(intent).unwrap_err().reason,
+            RecoveryDenialReason::RequirementsUnimplemented(_)
+        ));
+    }
 
     remnant(&path, REMNANT, b"unknown stage");
     fs::write(fixture.source.join("file"), b"xyz").unwrap();
