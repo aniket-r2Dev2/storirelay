@@ -12,6 +12,8 @@ pub mod confined_windows;
 pub mod destination_linux;
 #[cfg(target_os = "macos")]
 pub mod destination_macos;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod destination_namespace;
 #[cfg(windows)]
 pub mod destination_windows;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
