@@ -250,10 +250,10 @@ pub fn inspect_recovery_assessment(
     let namespace =
         inspect_destination_namespace(journal, folder, roots, reviewed, limits.namespace, cancel)
             .map_err(|error| match error {
-                NamespaceError::Cancelled => Error::Cancelled,
-                NamespaceError::Changed => Error::Changed,
-                other => Error::Namespace(other),
-            })?;
+            NamespaceError::Cancelled => Error::Cancelled,
+            NamespaceError::Changed => Error::Changed,
+            other => Error::Namespace(other),
+        })?;
     let interrupted = inspect_interrupted_migration(
         journal,
         folder,
