@@ -51,7 +51,8 @@ Versions are sequencing, not dates. Every milestone needs tests and review; unch
 - [x] Bounded advisory source-content receipt inspection across reviewed local roots using native checked readers, exact SHA-256 comparison, explicit deferred/nonverified observations, shared byte budget, and no recovery mutation.
 - [x] Bounded advisory destination directory checkpoint inspection through native handle-relative, no-follow, same-volume opens; report presence, unavailable paths and deferred or nonrecorded entries without claiming historical directory identity or contents.
 - [x] Bounded read-only destination namespace inventory of the created root and exact-spelling recorded directory paths, classifying missing, wrong-kind, unsupported, unexpected and equivalent names; never traverse unrecorded or unexpected directories.
-- [ ] Unified recovery review of fresh source, destination receipt, directory namespace and staging observations; assess remaining durable identity and authorization prerequisites without relying on stale observations.
+- [x] Unified advisory recovery assessment of freshly collected source, published receipt, destination namespace and staging observations with bounded independent budgets and final root/journal/lease checks; never confer recovery authority.
+- [ ] Evaluate durable identity and reauthorization prerequisites and design a fail-closed recovery policy separate from advisory findings.
 - [ ] Platform reauthorization and bookmark persistence across restart, assess native ID reuse and volume identity, durable session ownership, receipt-to-stage reconciliation, crash cleanup and Windows namespace durability review.
 
 ## 0.3 Google Drive to iCloud MVP
