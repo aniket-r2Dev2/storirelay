@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Add a fail-closed recovery policy gate with platform- and intent-specific missing prerequisites; all recovery mutations remain denied, regardless of advisory observations.
 - Combine fresh bounded source, published receipt, destination namespace and staging observations into a read-only recovery assessment with explicit unresolved findings and no recovery authorization.
 - Inventory the destination root and recorded directory namespaces with bounded name and type observations, explicit unexpected/equivalent names and no traversal of unresolved or unknown directories.
 - Observe recorded destination directory paths with bounded native handle-relative lookup, explicit unavailable and deferred observations, and no recovery mutations.
