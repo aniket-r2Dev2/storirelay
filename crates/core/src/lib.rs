@@ -41,6 +41,7 @@ pub mod published;
 pub mod receipt_reconciliation;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod recovery_assessment;
+pub mod recovery_evidence;
 pub mod recovery_policy;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod recovery_review;
