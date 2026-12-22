@@ -203,9 +203,7 @@ impl RecoveryEvidence {
             return Err(Error::NamedStageUnavailable);
         }
         let (tag, ordinal) = fields.role.tag_and_ordinal();
-        if tag >= 6
-            && !usize::try_from(ordinal).is_ok_and(|index| index < MAX_MANIFEST_ENTRIES)
-        {
+        if tag >= 6 && !usize::try_from(ordinal).is_ok_and(|index| index < MAX_MANIFEST_ENTRIES) {
             return Err(Error::Ordinal);
         }
         if [
@@ -425,11 +423,7 @@ mod tests {
             } else {
                 EvidenceRole::SourceRoot
             };
-            assert!(!decoded.matches_binding(
-                &[1; VALUE_BYTES],
-                &[2; VALUE_BYTES],
-                different_role
-            ));
+            assert!(!decoded.matches_binding(&[1; VALUE_BYTES], &[2; VALUE_BYTES], different_role));
         }
         let source = RecoveryEvidence::new(fields(EvidenceRole::SourceFile(0))).unwrap();
         assert!(!source.matches_binding(
