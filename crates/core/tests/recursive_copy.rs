@@ -29,6 +29,13 @@ use storirelay_core::receipt_reconciliation::{
     ReceiptAudit, ReceiptAuditError, ReceiptAuditLimits, ReceiptInspectionError,
     ReceiptObservation, audit_published_receipts, inspect_published_receipt,
 };
+#[cfg(target_os = "linux")]
+use storirelay_core::recovery_assessment::{
+    AssessmentFinding, AssessmentReason, RecoveryAssessment, RecoveryAssessmentError,
+    RecoveryAssessmentLimits, inspect_recovery_assessment,
+};
+#[cfg(target_os = "linux")]
+use storirelay_core::recovery_review::ReviewReason;
 use storirelay_core::recovery_roots::{
     AuthorizedRoot, RecoveryRootError, RecoveryRoots, inspect_recovery_roots,
     inspect_reviewed_recovery_roots,
@@ -2461,4 +2468,205 @@ fn namespace_inventory_does_not_follow_links_or_open_non_utf8_unknown_names() {
     assert!(fs::symlink_metadata(target.join("a")).unwrap().is_symlink());
     assert!(fixture.root.join("outside/deep").is_dir());
     assert_eq!(fs::read(target.join(&unknown)).unwrap(), b"unknown");
+}
+
+#[cfg(target_os = "linux")]
+fn assessment_limits() -> RecoveryAssessmentLimits {
+    RecoveryAssessmentLimits {
+        published: InspectionLimits {
+            receipt_start_index: 0,
+            receipt_checks: 1,
+            read_bytes: 4,
+        },
+        source: SourceInspectionLimits {
+            start_index: 0,
+            max_checks: 1,
+            read_bytes: 4,
+        },
+        namespace: NamespaceLimits {
+            max_directories: 4,
+            max_entries: 8,
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_assessment(
+    fixture: &Fixture,
+    journal: &Journal,
+    limits: RecoveryAssessmentLimits,
+    cancelled: bool,
+) -> Result<RecoveryAssessment, RecoveryAssessmentError> {
+    let source = open_directory(&fixture.source);
+    let parent = open_directory(&fixture.target);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &parent,
+            path: &fixture.target,
+        },
+        staging: None,
+    };
+    inspect_recovery_assessment(
+        journal,
+        &DestinationName::new("copy").unwrap(),
+        &roots,
+        &fixture.manifest_in("assessment-review"),
+        limits,
+        &AtomicBool::new(cancelled),
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn assessment_combines_receipts_and_namespace_without_certifying_directories() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    let before = journal.checkpoints().unwrap();
+    let bindings = journal.stage_bindings().unwrap();
+    let target = fixture.target.join("copy");
+    let clean = inspect_assessment(&fixture, &journal, assessment_limits(), false).unwrap();
+    assert_eq!(clean.matching_file_pairs, 1);
+    assert_eq!(clean.reserved_read_bytes, 8);
+    assert_eq!(clean.findings.len(), 3);
+    assert!(clean.findings.iter().all(|finding| {
+        finding.reason == AssessmentReason::Interrupted(ReviewReason::DirectoryNotVerified)
+    }));
+
+    fs::write(fixture.source.join("c"), b"xyz").unwrap();
+    fs::write(target.join("b/extra"), b"keep").unwrap();
+    let report = inspect_assessment(&fixture, &journal, assessment_limits(), false).unwrap();
+    assert_eq!(report.matching_file_pairs, 0);
+    assert_eq!(report.reserved_read_bytes, 8);
+    assert_eq!(
+        report.interrupted.entries[3].published,
+        PublishedObservation::Match
+    );
+    assert!(matches!(
+        report.source.entries[3].source,
+        SourceObservation::MismatchOrUnavailable(_)
+    ));
+    assert_eq!(report.findings.len(), 5);
+    assert_eq!(
+        report.findings[3],
+        AssessmentFinding {
+            index: Some(2),
+            reason: AssessmentReason::UnexpectedDestinationNames { count: 1 },
+        }
+    );
+    assert_eq!(
+        report.findings[4],
+        AssessmentFinding {
+            index: Some(3),
+            reason: AssessmentReason::SourceMismatchOrUnavailable,
+        }
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+    assert_eq!(fs::read(target.join("c")).unwrap(), b"abc");
+    assert_eq!(fs::read(target.join("b/extra")).unwrap(), b"keep");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn assessment_preserves_deferred_reads_and_rejects_exhausted_or_invalid_limits() {
+    let fixture = Fixture::new();
+    let journal = completed_journal(&fixture);
+    let base = assessment_limits();
+    let mut limits = base;
+    limits.source.read_bytes = 0;
+    let report = inspect_assessment(&fixture, &journal, limits, false).unwrap();
+    assert_eq!(
+        report.interrupted.entries[0].published,
+        PublishedObservation::Match
+    );
+    assert_eq!(report.source.entries[0].source, SourceObservation::Deferred);
+    assert_eq!(report.matching_file_pairs, 0);
+    assert_eq!(report.reserved_read_bytes, 4);
+    assert_eq!(
+        report.findings,
+        vec![AssessmentFinding {
+            index: Some(0),
+            reason: AssessmentReason::SourceDeferred,
+        }]
+    );
+
+    assert_eq!(
+        inspect_assessment(&fixture, &journal, base, true),
+        Err(RecoveryAssessmentError::Cancelled)
+    );
+    limits = base;
+    limits.namespace.max_entries = 0;
+    assert_eq!(
+        inspect_assessment(&fixture, &journal, limits, false),
+        Err(RecoveryAssessmentError::Namespace(
+            NamespaceError::EntryLimit
+        ))
+    );
+    limits = base;
+    limits.published.read_bytes = u64::MAX;
+    assert_eq!(
+        inspect_assessment(&fixture, &journal, limits, false),
+        Err(RecoveryAssessmentError::InvalidLimits)
+    );
+    limits = base;
+    limits.source.start_index = 2;
+    assert_eq!(
+        inspect_assessment(&fixture, &journal, limits, false),
+        Err(RecoveryAssessmentError::InvalidLimits)
+    );
+    let target = fixture.target.join("copy/file");
+    fs::remove_file(&target).unwrap();
+    let missing = inspect_assessment(&fixture, &journal, base, false).unwrap();
+    assert!(missing.findings.contains(&AssessmentFinding {
+        index: Some(0),
+        reason: AssessmentReason::DestinationNameMissing,
+    }));
+    assert!(missing.findings.contains(&AssessmentFinding {
+        index: Some(0),
+        reason: AssessmentReason::Interrupted(ReviewReason::ReceiptMismatchOrUnavailable),
+    }));
+    assert_eq!(missing.matching_file_pairs, 0);
+    assert!(!target.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn assessment_does_not_adopt_present_started_or_pending_names() {
+    let fixture = Fixture::new();
+    let journal = directory_job(&fixture);
+    drop(journal);
+    let path = fixture.root.join("directory-review.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM stage_binding", []).unwrap();
+    db.execute(
+        "UPDATE entry SET state=CASE ordinal WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 0 END,digest=NULL",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let journal = Journal::open(&path).unwrap();
+    let before = journal.checkpoints().unwrap();
+    let report = inspect_assessment(&fixture, &journal, assessment_limits(), false).unwrap();
+    assert_eq!(report.reserved_read_bytes, 0);
+    assert_eq!(report.matching_file_pairs, 0);
+    for index in 1..=3 {
+        assert!(report.findings.contains(&AssessmentFinding {
+            index: Some(index),
+            reason: AssessmentReason::UnverifiedDestinationPresent,
+        }));
+    }
+    assert!(report.findings.contains(&AssessmentFinding {
+        index: Some(1),
+        reason: AssessmentReason::Interrupted(ReviewReason::InterruptedOutcomeUnknown),
+    }));
+    assert!(report.findings.contains(&AssessmentFinding {
+        index: Some(3),
+        reason: AssessmentReason::Interrupted(ReviewReason::PendingNotInspected),
+    }));
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(fs::read(fixture.target.join("copy/c")).unwrap(), b"abc");
 }

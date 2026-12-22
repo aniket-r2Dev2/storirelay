@@ -5,6 +5,7 @@ use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use storirelay_core::destination_namespace::NamespaceLimits;
 use storirelay_core::directory::DirectoryParent;
 use storirelay_core::interrupted_report::{
     InspectionError, InspectionLimits, InterruptedReport, PublishedObservation, StageObservation,
@@ -17,10 +18,15 @@ use storirelay_core::manifest::ManifestLimits;
 use storirelay_core::private_staging::{PrivateStaging, provision};
 use storirelay_core::provider::{OpaqueId, ProviderInstanceId};
 use storirelay_core::provider_io::DestinationName;
+use storirelay_core::recovery_assessment::{
+    AssessmentFinding, AssessmentReason, RecoveryAssessment, RecoveryAssessmentError,
+    RecoveryAssessmentLimits, inspect_recovery_assessment,
+};
 use storirelay_core::recovery_roots::{AuthorizedRoot, RecoveryRoots};
 use storirelay_core::recursive_copy::{
     TreeTarget, execute_tree_journaled, execute_tree_journaled_with_session,
 };
+use storirelay_core::source_reconciliation::{SourceInspectionLimits, SourceObservation};
 use storirelay_core::staging_recovery::{
     BoundLeaseError, BoundStagingLease, RecoveryError, RemnantInspectionError, RemnantObservation,
     SessionState, acquire_bound_staging_lease, inventory,
@@ -899,4 +905,127 @@ fn interrupted_report_keeps_started_partial_and_pending_entries_unresolved() {
     assert_eq!(journal.checkpoints().unwrap(), before);
     assert_eq!(fs::read(stage).unwrap(), b"a");
     assert_eq!(fs::read(fixture.target.join("copy/b")).unwrap(), b"def");
+}
+
+fn inspect_assessment(
+    fixture: &Fixture,
+    journal: &Journal,
+    path: &Path,
+    lease: &BoundStagingLease,
+    limits: RecoveryAssessmentLimits,
+) -> Result<RecoveryAssessment, RecoveryAssessmentError> {
+    let source = open_directory(&fixture.source);
+    let destination = open_directory(&fixture.target);
+    let staging = open_directory(path);
+    let roots = RecoveryRoots {
+        source: AuthorizedRoot {
+            handle: &source,
+            path: &fixture.source,
+        },
+        destination_parent: AuthorizedRoot {
+            handle: &destination,
+            path: &fixture.target,
+        },
+        staging: Some(AuthorizedRoot {
+            handle: &staging,
+            path,
+        }),
+    };
+    inspect_recovery_assessment(
+        journal,
+        &DestinationName::new("copy").unwrap(),
+        &roots,
+        &fixture.manifest(),
+        limits,
+        &AtomicBool::new(false),
+        lease,
+    )
+}
+
+#[test]
+fn assessment_rechecks_named_stage_source_and_destination_on_every_invocation() {
+    let fixture = Fixture::new();
+    fs::write(fixture.source.join("file"), b"abc").unwrap();
+    let session = fixture.session();
+    let path = session.path().to_owned();
+    let journal = fixture.journal(&session, false);
+    let before = journal.checkpoints().unwrap();
+    let bindings = journal.stage_bindings().unwrap();
+    drop(session);
+    let lease = acquire_bound_staging_lease(&journal, &parent(&path), &path).unwrap();
+    let limits = RecoveryAssessmentLimits {
+        published: InspectionLimits {
+            receipt_start_index: 0,
+            receipt_checks: 1,
+            read_bytes: 4,
+            staging_entries: 2,
+        },
+        source: SourceInspectionLimits {
+            start_index: 0,
+            max_checks: 1,
+            read_bytes: 4,
+        },
+        namespace: NamespaceLimits {
+            max_directories: 1,
+            max_entries: 2,
+        },
+    };
+    let clean = inspect_assessment(&fixture, &journal, &path, &lease, limits).unwrap();
+    assert!(clean.findings.is_empty());
+    assert_eq!(clean.matching_file_pairs, 1);
+    assert_eq!(clean.reserved_read_bytes, 8);
+    assert_eq!(clean.interrupted.unassociated_staging_entries, Some(0));
+
+    remnant(&path, REMNANT, b"unknown stage");
+    fs::write(fixture.source.join("file"), b"xyz").unwrap();
+    fs::write(fixture.target.join("copy/extra"), b"unknown target").unwrap();
+    let changed = inspect_assessment(&fixture, &journal, &path, &lease, limits).unwrap();
+    assert_eq!(
+        changed.interrupted.entries[0].published,
+        PublishedObservation::Match
+    );
+    assert!(matches!(
+        changed.source.entries[0].source,
+        SourceObservation::MismatchOrUnavailable(_)
+    ));
+    assert_eq!(changed.matching_file_pairs, 0);
+    assert_eq!(changed.reserved_read_bytes, 8);
+    assert_eq!(
+        changed.findings,
+        vec![
+            AssessmentFinding {
+                index: None,
+                reason: AssessmentReason::UnassociatedStagingNames { count: 1 },
+            },
+            AssessmentFinding {
+                index: None,
+                reason: AssessmentReason::UnexpectedDestinationNames { count: 1 },
+            },
+            AssessmentFinding {
+                index: Some(0),
+                reason: AssessmentReason::SourceMismatchOrUnavailable,
+            },
+        ]
+    );
+    let mut limited = limits;
+    limited.published.staging_entries = 1;
+    assert_eq!(
+        inspect_assessment(&fixture, &journal, &path, &lease, limited),
+        Err(RecoveryAssessmentError::Published(
+            InspectionError::Remnants(RemnantInspectionError::LimitExceeded)
+        ))
+    );
+    limited.published.staging_entries = 0;
+    assert_eq!(
+        inspect_assessment(&fixture, &journal, &path, &lease, limited),
+        Err(RecoveryAssessmentError::InvalidLimits)
+    );
+    assert_eq!(journal.checkpoints().unwrap(), before);
+    assert_eq!(journal.stage_bindings().unwrap(), bindings);
+    assert_eq!(fs::read(path.join(REMNANT)).unwrap(), b"unknown stage");
+    assert_eq!(fs::read(fixture.target.join("copy/file")).unwrap(), b"abc");
+    assert_eq!(
+        fs::read(fixture.target.join("copy/extra")).unwrap(),
+        b"unknown target"
+    );
 }
