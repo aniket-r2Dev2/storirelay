@@ -23,6 +23,8 @@ pub mod directory_reconciliation;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod interrupted_report;
 pub mod journal;
+#[cfg(target_os = "linux")]
+pub mod linux_identity_probe;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod local_copy;
 pub mod local_discovery;
