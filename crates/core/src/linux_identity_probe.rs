@@ -225,8 +225,8 @@ fn mountinfo(
             return Err(Error::InvalidMountInfo);
         }
         decimal(fields.next().ok_or(Error::InvalidMountInfo)?).ok_or(Error::InvalidMountInfo)?;
-        let actual_device = device(fields.next().ok_or(Error::InvalidMountInfo)?)
-            .ok_or(Error::InvalidMountInfo)?;
+        let actual_device =
+            device(fields.next().ok_or(Error::InvalidMountInfo)?).ok_or(Error::InvalidMountInfo)?;
         if actual_device != expected_device {
             return Err(Error::Changed);
         }
@@ -380,7 +380,11 @@ mod tests {
             (b"xfs".as_slice(), XFS_MAGIC, RecoveryFilesystem::Xfs),
             (b"btrfs".as_slice(), BTRFS_MAGIC, RecoveryFilesystem::Btrfs),
             (b"ext3".as_slice(), EXT_MAGIC, RecoveryFilesystem::Unknown),
-            (b"overlay".as_slice(), EXT_MAGIC, RecoveryFilesystem::Unknown),
+            (
+                b"overlay".as_slice(),
+                EXT_MAGIC,
+                RecoveryFilesystem::Unknown,
+            ),
         ] {
             assert_eq!(filesystem(name, magic), Ok(expected));
         }
@@ -579,7 +583,8 @@ mod tests {
         ));
         fs::remove_file(&alias).unwrap();
         symlink(&path, &alias).unwrap();
-        let link = File::from(open(&alias, OFlags::PATH | OFlags::NOFOLLOW, Mode::empty()).unwrap());
+        let link =
+            File::from(open(&alias, OFlags::PATH | OFlags::NOFOLLOW, Mode::empty()).unwrap());
         assert!(matches!(
             observe_linux_identity(&link),
             Err(LinuxIdentityError::UnsupportedObject)
