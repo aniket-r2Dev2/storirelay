@@ -31,7 +31,8 @@ Linux developer environment without export-handle support may report the
 capability unavailable; the strict environment variable and GitHub Actions
 require a successful native observation. The optional
 `STORIRELAY_EXPORT_HANDLE_TEST_DIR` selects a directory on a disposable
-filesystem for the test fixture. The pure tests exercise ABI layout,
+filesystem for the test fixture. GitHub Actions uses the checked-out workspace
+rather than relying on the runner's temporary filesystem. The pure tests exercise ABI layout,
 length/type/mount validation, syscall error classification and synthetic
 comparison disagreement.
 

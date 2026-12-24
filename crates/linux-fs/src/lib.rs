@@ -44,7 +44,9 @@ struct Object {
 }
 
 fn object(file: &File) -> Result<Object, ExportHandleError> {
-    let metadata = file.metadata().map_err(|_| ExportHandleError::Unavailable)?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| ExportHandleError::Unavailable)?;
     let links = metadata.nlink();
     let kind = if metadata.is_file() && links == 1 {
         Kind::RegularFile
@@ -298,7 +300,10 @@ mod tests {
     #[test]
     fn comparison_requires_mount_device_and_handle_agreement() {
         let first = snapshot();
-        assert_eq!(compare(first, first), Ok(LiveComparison::MatchingLiveHandle));
+        assert_eq!(
+            compare(first, first),
+            Ok(LiveComparison::MatchingLiveHandle)
+        );
         let mut second = first;
         second.handle.mount_id += 1;
         assert_eq!(compare(first, second), Ok(LiveComparison::DifferentMount));
@@ -326,6 +331,7 @@ mod tests {
                 .unwrap()
                 .as_nanos();
             let root = std::env::var_os("STORIRELAY_EXPORT_HANDLE_TEST_DIR")
+                .or_else(|| std::env::var_os("GITHUB_WORKSPACE"))
                 .map_or_else(std::env::temp_dir, PathBuf::from);
             let path = root.join(format!(
                 "storirelay-export-{}-{nonce}-{}",
