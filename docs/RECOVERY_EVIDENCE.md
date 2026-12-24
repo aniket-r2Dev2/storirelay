@@ -64,3 +64,5 @@ References motivating the pending platform-specific design:
 ## Integration sequence
 
 First review concrete native proof schemes and filesystem profiles, including reproducible replacement, reuse, reformat, mount/alias, restart and revoked-access tests. Then design original lifecycle capture and a private persisted evidence-set schema with trusted provenance, cross-record bindings and transactional consistency. Only a separately reviewed trusted producer under live authorization and exclusive ownership may authenticate evidence. Until then even a byte-perfect roundtrip cannot enable a recovery intent. No legacy journal data is backfilled or reinterpreted.
+
+The first [Linux native identity experiment](LINUX_IDENTITY_PROBE.md) observes live mount and object metadata and detects replacement while a handle is held. It deliberately has no conversion to this envelope and does not approve a proof scheme or filesystem.
