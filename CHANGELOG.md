@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Add an experimental read-only Linux pinned-handle identity and mount profile probe with bounded mountinfo parsing, explicit incomplete evidence and replacement detection; no durable proof or recovery permission.
 - Define a strict versioned recovery evidence envelope and deny-only native filesystem candidate matrix, with no historical identity upgrades, persisted authorization grants or recovery authority.
 - Add a fail-closed recovery policy gate with platform- and intent-specific missing prerequisites; all recovery mutations remain denied, regardless of advisory observations.
 - Combine fresh bounded source, published receipt, destination namespace and staging observations into a read-only recovery assessment with explicit unresolved findings and no recovery authorization.
