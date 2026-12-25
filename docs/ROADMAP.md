@@ -56,7 +56,8 @@ Versions are sequencing, not dates. Every milestone needs tests and review; unch
 - [x] Define and structurally validate a proposed versioned recovery identity/authorization evidence envelope and explicit deny-only filesystem candidate matrix; reject legacy advisory identifiers (see [evidence format](RECOVERY_EVIDENCE.md)).
 - [x] Investigate Linux live mount and object metadata with bounded handle-based statx/fstatfs/mountinfo probes, explicit incomplete observations and native replacement tests (see [Linux identity probe](LINUX_IDENTITY_PROBE.md)); no durable identity claim.
 - [x] Evaluate live Linux export handles from already-open descriptors, with conservative validation, native replacement/deletion tests and no history, reopening or authorization; see [export-handle experiment](LINUX_EXPORT_HANDLE.md).
-- [ ] Validate ext4-specific export-handle encoding, durable volume identity, mount aliases, deletion/reuse, reboot, clone/reformat and later reauthorization on controlled disposable filesystems.
+- [x] Check the narrow ext4 inode/generation candidate format against the pinned descriptor, filesystem magic and bounded mountinfo; reject visible aliases and subtree mounts; exercise deletion and bounded reuse attempts without granting authority.
+- [ ] Validate durable ext4 volume identity, actual mount aliases, repeated inode reuse, reboot, clone/reformat and later reauthorization on controlled disposable filesystems.
 - [ ] Select and validate concrete durable native proof schemes and filesystem support profiles, including original capture and trusted evidence-set storage; do not promote any candidate until native replacement, reuse, mount and reauthorization tests pass.
 - [ ] Platform reauthorization and bookmark persistence across restart, assess native ID reuse and volume identity, durable session ownership, receipt-to-stage reconciliation, crash cleanup and Windows namespace durability review.
 

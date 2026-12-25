@@ -5,6 +5,9 @@
 #![cfg(target_os = "linux")]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod ext4;
+pub use ext4::Ext4CandidateError;
+
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -434,4 +437,80 @@ mod tests {
             ExportHandleError::IneligibleObject
         );
     }
+    #[test]
+    fn native_ext4_candidate_checks_lifecycle_and_bounded_inode_reuse() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("ext4-original");
+        let strict = std::env::var_os("STORIRELAY_REQUIRE_EXT4").is_some()
+            || std::env::var_os("STORIRELAY_REQUIRE_INODE_REUSE").is_some();
+        fs::write(&path, b"same contents").unwrap();
+        let first = {
+            let file = File::open(&path).unwrap();
+            let observed = match observe_export_handle(&file) {
+                Ok(observed) => observed,
+                Err(
+                    error @ (ExportHandleError::Unsupported
+                    | ExportHandleError::AccessDenied
+                    | ExportHandleError::HandleTooLarge
+                    | ExportHandleError::Unavailable),
+                ) if !strict && std::env::var_os("GITHUB_ACTIONS").is_none() => {
+                    eprintln!("Export-handle probe unavailable: {error:?}");
+                    return;
+                }
+                Err(error) => panic!("Export-handle probe failed: {error:?}"),
+            };
+            match observed.check_ext4_candidate() {
+                Ok(()) => {}
+                Err(error @ (Ext4CandidateError::NotExt4 | Ext4CandidateError::AmbiguousMount))
+                    if !strict =>
+                {
+                    eprintln!("Narrow ext4 candidate profile unavailable: {error:?}");
+                    return;
+                }
+                Err(error) => panic!("Ext4 candidate validation failed: {error:?}"),
+            }
+            let moved = fixture.0.join("ext4-renamed");
+            fs::rename(&path, &moved).unwrap();
+            observed.check_ext4_candidate().unwrap();
+            let replacement = File::open(&moved).unwrap();
+            assert_eq!(
+                observed.compare_current(&replacement),
+                Ok(LiveComparison::MatchingLiveHandle)
+            );
+            fs::remove_file(moved).unwrap();
+            assert_eq!(
+                observed.check_ext4_candidate(),
+                Err(Ext4CandidateError::Export(ExportHandleError::IneligibleObject))
+            );
+            // Test-only copy; the production interface exposes no raw handle.
+            observed.snapshot
+        };
+
+        // Once all original descriptors are closed, inode reuse is possible.
+        // On a large or busy filesystem it is not guaranteed within the bound.
+        let mut reused = false;
+        for _ in 0..256 {
+            fs::write(&path, b"same contents").unwrap();
+            let file = File::open(&path).unwrap();
+            let observed = observe_export_handle(&file).unwrap();
+            observed.check_ext4_candidate().unwrap();
+            if observed.snapshot.object.inode == first.object.inode {
+                assert_ne!(
+                    observed.snapshot.handle.payload[4..8],
+                    first.handle.payload[4..8]
+                );
+                reused = true;
+                break;
+            }
+            fs::remove_file(&path).unwrap();
+        }
+        if !reused {
+            assert!(
+                std::env::var_os("STORIRELAY_REQUIRE_INODE_REUSE").is_none(),
+                "No inode reuse observed within 256 attempts"
+            );
+            eprintln!("No inode reuse observed within 256 attempts; not validated");
+        }
+    }
+
 }
