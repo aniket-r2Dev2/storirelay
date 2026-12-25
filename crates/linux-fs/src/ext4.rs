@@ -64,10 +64,7 @@ fn mount_record(
     expected_device: (u32, u32),
 ) -> Result<Vec<u8>, Ext4CandidateError> {
     let unavailable = Ext4CandidateError::MountInfoUnavailable;
-    if contents.is_empty()
-        || contents.len() > MAX_MOUNTINFO_BYTES
-        || !contents.ends_with(b"\n")
-    {
+    if contents.is_empty() || contents.len() > MAX_MOUNTINFO_BYTES || !contents.ends_with(b"\n") {
         return Err(unavailable);
     }
     let mut matching = None;
@@ -271,7 +268,11 @@ mod tests {
             Err(Ext4CandidateError::AmbiguousMount)
         );
         assert_eq!(
-            mount_record(b"42 12 8:1 /subtree /mnt rw - ext4 /dev/sda1 rw\n", 42, (8, 1)),
+            mount_record(
+                b"42 12 8:1 /subtree /mnt rw - ext4 /dev/sda1 rw\n",
+                42,
+                (8, 1)
+            ),
             Err(Ext4CandidateError::AmbiguousMount)
         );
         let duplicate = [EXT4, EXT4].concat();

@@ -480,7 +480,9 @@ mod tests {
             fs::remove_file(moved).unwrap();
             assert_eq!(
                 observed.check_ext4_candidate(),
-                Err(Ext4CandidateError::Export(ExportHandleError::IneligibleObject))
+                Err(Ext4CandidateError::Export(
+                    ExportHandleError::IneligibleObject
+                ))
             );
             // Test-only copy; the production interface exposes no raw handle.
             observed.snapshot
@@ -512,5 +514,4 @@ mod tests {
             eprintln!("No inode reuse observed within 256 attempts; not validated");
         }
     }
-
 }
