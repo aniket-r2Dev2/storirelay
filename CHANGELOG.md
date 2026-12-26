@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Observe external ext4 UUIDs through the read-only filesystem ioctl, distinguish matching live mounts from duplicate UUIDs, and test clone/reformat ambiguity on disposable images; no durable identity or recovery authority.
 - Validate the narrow live ext4 inode/generation export format, reject ambiguous visible mounts, and exercise bounded inode reuse; no filesystem certification, durable volume proof or recovery authorization.
 - Add an isolated experimental Linux export-handle probe and fail-closed live comparison using borrowed descriptors, with native rename/replacement/deletion tests; no durable proof or recovery authorization.
 - Add an experimental read-only Linux pinned-handle identity and mount profile probe with bounded mountinfo parsing, explicit incomplete evidence and replacement detection; no durable proof or recovery permission.

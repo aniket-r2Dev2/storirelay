@@ -34,6 +34,28 @@ may have ext-family compatibility features, and even an apparently unique
 root mount does not rule out aliases outside the visible namespace. A
 successful check never certifies an ext4 volume or grants recovery authority.
 
+## External filesystem UUID candidate
+
+`observe_ext4_volume` obtains the external filesystem UUID with the read-only
+Linux `FS_IOC_GETFSUUID` ioctl on an already-open eligible file or directory.
+It requires the narrow ext4 candidate profile above, precisely 16
+UUID bytes (the UUID must not be all zero), and agreement across repeated
+descriptor, mount and UUID observations. Other ioctl responses are refused;
+there is no raw block-device lookup, path reopening, ioctl write, or fallback
+for older kernels. An `O_PATH` descriptor may not support the ioctl.
+
+The borrowing observation exposes only comparison outcomes:
+
+- `MatchingLiveMountAndUuid`: current mount ID, device, mount record and UUID
+  agree, not proof of historical volume identity.
+- `SameUuidDifferentLiveMount`: possible clone, alias or mount change,
+  explicitly not a match.
+- `DifferentUuid`: observed filesystem UUIDs differ, not proof of prior identity.
+
+Inconsistent mount/UUID observations on the same live mount fail closed. Raw
+UUIDs and mount rows are not exposed or serialized. This is not connected to
+the recovery journal or mutation paths.
+
 ## Validation
 
 ```sh
@@ -41,6 +63,19 @@ cargo test -p storirelay-linux-fs --locked -- --show-output
 STORIRELAY_REQUIRE_EXPORT_HANDLES=1 cargo test -p storirelay-linux-fs --locked
 STORIRELAY_REQUIRE_EXT4=1 STORIRELAY_EXPORT_HANDLE_TEST_DIR=/path/to/disposable/ext4 cargo test -p storirelay-linux-fs --locked -- --show-output
 ```
+
+For strict UUID validation on a supported ext4 fixture:
+
+```sh
+STORIRELAY_REQUIRE_EXT4_UUID=1 STORIRELAY_EXPORT_HANDLE_TEST_DIR=/path/to/disposable/ext4 cargo test -p storirelay-linux-fs --locked native_ext4_volume_candidate -- --show-output
+bash scripts/test-ext4-volume-images.sh
+```
+
+Linux CI requires the strict UUID test and executes the image experiment with
+e2fsprogs and blkid. The script creates its own temporary regular-file images,
+never mounts them, and demonstrates identical UUIDs after a byte clone, a new
+UUID after random reformat, and deliberate reuse of the old UUID by reformat.
+This validates UUID ambiguity, not reboot or actual mounted-clone behavior.
 
 The native probe tests use new disposable files and directories, validate
 independent descriptors, rename, replacement with identical contents and
@@ -66,8 +101,9 @@ historical handles or changes mounts.
 
 ## Not established by this experiment
 
-- The ext4 candidate classification and format are not a support certificate
-  or a stable volume identifier. No filesystem UUID is captured.
+- The ext4 candidate classification and format are not a support certificate.
+  The external UUID is a useful candidate attribute, not a durable unique
+  volume identity: raw clones and intentional UUID reuse can duplicate it.
 - The mount ID and device number are live kernel observations, not stable
   volume identities. Mount aliases, namespaces, reboot, reformat and clone
   behavior must be tested separately.
@@ -87,3 +123,5 @@ Native references:
 - [Linux generic inode/generation encoding](https://github.com/torvalds/linux/blob/master/fs/libfs.c)
 - [mountinfo(5)](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html)
 - [statfs(2)](https://man7.org/linux/man-pages/man2/statfs.2.html)
+- [Linux filesystem UUID ioctl UAPI](https://github.com/torvalds/linux/blob/master/include/uapi/linux/fs.h)
+- [ext4 superblock documentation](https://docs.kernel.org/filesystems/ext4/super.html)
