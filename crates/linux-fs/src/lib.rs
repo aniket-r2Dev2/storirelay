@@ -7,6 +7,8 @@
 
 mod ext4;
 pub use ext4::Ext4CandidateError;
+mod volume;
+pub use volume::{Ext4VolumeError, Ext4VolumeObservation, LiveVolumeComparison, observe_ext4_volume};
 
 use std::fs::File;
 use std::io;
@@ -513,5 +515,61 @@ mod tests {
             );
             eprintln!("No inode reuse observed within 256 attempts; not validated");
         }
+    }
+    #[test]
+    fn native_ext4_volume_candidate_matches_file_and_directory_and_rejects_deletion() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("volume-original");
+        let strict = std::env::var_os("STORIRELAY_REQUIRE_EXT4_UUID").is_some();
+        fs::write(&path, b"volume test").unwrap();
+        let file = File::open(&path).unwrap();
+        let volume = match observe_ext4_volume(&file) {
+            Ok(volume) => volume,
+            Err(
+                error @ (Ext4VolumeError::Unsupported
+                | Ext4VolumeError::Candidate(
+                    Ext4CandidateError::NotExt4 | Ext4CandidateError::AmbiguousMount,
+                )),
+            ) if !strict => {
+                eprintln!("Narrow ext4 UUID profile unavailable: {error:?}");
+                return;
+            }
+            Err(
+                error @ Ext4VolumeError::Candidate(Ext4CandidateError::Export(
+                    ExportHandleError::Unsupported
+                    | ExportHandleError::AccessDenied
+                    | ExportHandleError::HandleTooLarge
+                    | ExportHandleError::Unavailable,
+                )),
+            ) if !strict && std::env::var_os("GITHUB_ACTIONS").is_none() => {
+                eprintln!("Native export handles unavailable: {error:?}");
+                return;
+            }
+            Err(error) => panic!("Ext4 volume UUID observation failed: {error:?}"),
+        };
+        let directory = File::open(&fixture.0).unwrap();
+        assert_eq!(
+            volume.compare_current(&directory),
+            Ok(LiveVolumeComparison::MatchingLiveMountAndUuid)
+        );
+        assert_eq!(
+            volume.compare_current(&file.try_clone().unwrap()),
+            Ok(LiveVolumeComparison::MatchingLiveMountAndUuid)
+        );
+        let moved = fixture.0.join("volume-renamed");
+        fs::rename(&path, &moved).unwrap();
+        assert_eq!(
+            volume.compare_current(&File::open(&moved).unwrap()),
+            Ok(LiveVolumeComparison::MatchingLiveMountAndUuid)
+        );
+        assert_eq!(format!("{volume:?}"), "Ext4VolumeObservation { .. }");
+        fs::remove_file(moved).unwrap();
+        assert_eq!(
+            volume.compare_current(&directory),
+            Err(Ext4VolumeError::Candidate(Ext4CandidateError::Export(
+                ExportHandleError::IneligibleObject
+            )))
+        );
+        eprintln!("Native ext4 UUID: file/directory, clone descriptor, rename and deletion passed");
     }
 }

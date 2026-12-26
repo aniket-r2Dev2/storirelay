@@ -153,6 +153,10 @@ impl LiveExportHandle<'_> {
     /// ext4 FILEID_INO32_GEN research profile. Success is not a volume ID,
     /// historical proof, filesystem support certificate or authorization.
     pub fn check_ext4_candidate(&self) -> Result<(), Ext4CandidateError> {
+        self.checked_ext4_mount().map(|_| ())
+    }
+
+    pub(super) fn checked_ext4_mount(&self) -> Result<Vec<u8>, Ext4CandidateError> {
         let first = capture(self.file).map_err(Ext4CandidateError::Export)?;
         if first != self.snapshot {
             return Err(Ext4CandidateError::Changed);
@@ -169,7 +173,7 @@ impl LiveExportHandle<'_> {
         if capture(self.file).map_err(Ext4CandidateError::Export)? != first {
             return Err(Ext4CandidateError::Changed);
         }
-        Ok(())
+        Ok(mount)
     }
 }
 
