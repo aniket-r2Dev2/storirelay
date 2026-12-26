@@ -38,7 +38,7 @@ successful check never certifies an ext4 volume or grants recovery authority.
 
 `observe_ext4_volume` obtains the external filesystem UUID with the read-only
 Linux `FS_IOC_GETFSUUID` ioctl on an already-open eligible file or directory.
-It requires the narrow ext4 candidate profile above, precisely 16 nonzero
+It requires the narrow ext4 candidate profile above, precisely 16
 UUID bytes (the UUID must not be all zero), and agreement across repeated
 descriptor, mount and UUID observations. Other ioctl responses are refused;
 there is no raw block-device lookup, path reopening, ioctl write, or fallback

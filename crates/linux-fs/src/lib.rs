@@ -8,7 +8,9 @@
 mod ext4;
 pub use ext4::Ext4CandidateError;
 mod volume;
-pub use volume::{Ext4VolumeError, Ext4VolumeObservation, LiveVolumeComparison, observe_ext4_volume};
+pub use volume::{
+    Ext4VolumeError, Ext4VolumeObservation, LiveVolumeComparison, observe_ext4_volume,
+};
 
 use std::fs::File;
 use std::io;
