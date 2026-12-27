@@ -58,7 +58,8 @@ Versions are sequencing, not dates. Every milestone needs tests and review; unch
 - [x] Evaluate live Linux export handles from already-open descriptors, with conservative validation, native replacement/deletion tests and no history, reopening or authorization; see [export-handle experiment](LINUX_EXPORT_HANDLE.md).
 - [x] Check the narrow ext4 inode/generation candidate format against the pinned descriptor, filesystem magic and bounded mountinfo; reject visible aliases and subtree mounts; exercise deletion and bounded reuse attempts without granting authority.
 - [x] Capture the external ext4 filesystem UUID using a read-only descriptor ioctl, compare repeated live mount/UUID observations without exposing raw values, and use disposable regular-file images to test clone and reformat ambiguity.
-- [ ] Establish durable ext4 volume provenance beyond UUID equality; validate actual mounted clones, mount aliases, repeated inode reuse, reboot/remount and later reauthorization on controlled disposable filesystems.
+- [x] Validate actual mounted ext4 byte clones, root/subtree bind aliases, remount continuity and mounted reformat with reused/random UUID using disposable hosted Linux loopback images; no historical identity or recovery authorization.
+- [ ] Establish durable ext4 volume provenance beyond UUID equality; validate reboot, namespace visibility, repeated inode reuse and later reauthorization on controlled disposable filesystems.
 - [ ] Select and validate concrete durable native proof schemes and filesystem support profiles, including original capture and trusted evidence-set storage; do not promote any candidate until native replacement, reuse, mount and reauthorization tests pass.
 - [ ] Platform reauthorization and bookmark persistence across restart, assess native ID reuse and volume identity, durable session ownership, receipt-to-stage reconciliation, crash cleanup and Windows namespace durability review.
 

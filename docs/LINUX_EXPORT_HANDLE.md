@@ -75,7 +75,24 @@ Linux CI requires the strict UUID test and executes the image experiment with
 e2fsprogs and blkid. The script creates its own temporary regular-file images,
 never mounts them, and demonstrates identical UUIDs after a byte clone, a new
 UUID after random reformat, and deliberate reuse of the old UUID by reformat.
-This validates UUID ambiguity, not reboot or actual mounted-clone behavior.
+This validates UUID ambiguity without mounting the images.
+
+Linux CI also runs `scripts/test-ext4-mounted-volumes.sh` on a disposable
+GitHub-hosted Linux VM. Only that fixture script uses noninteractive sudo to
+mount and unmount its own temporary regular-file images, read-only with
+nosuid/nodev/noexec, including a full-root bind mount and a subtree bind
+mount. All Rust probes are executed as the ordinary runner user. The script
+refuses local or self-hosted execution and never accepts a device or image
+path. Cleanup unmounts aliases before images and never recursively removes
+mountpoints.
+
+The controlled probes require an actual mounted byte clone to duplicate the
+UUID, inode and opaque handle while reporting a different live mount; both
+sides of visible aliases must fail closed. They also compare test-only
+fingerprints before unmount and after reopening the known fixture on remount,
+and check mounted reformat with reused and random UUIDs. The private test
+record is removed with the fixtures; no production API exposes or persists
+these bytes. An unmount/remount is not a reboot or a reauthorization test.
 
 The native probe tests use new disposable files and directories, validate
 independent descriptors, rename, replacement with identical contents and
@@ -105,17 +122,18 @@ historical handles or changes mounts.
   The external UUID is a useful candidate attribute, not a durable unique
   volume identity: raw clones and intentional UUID reuse can duplicate it.
 - The mount ID and device number are live kernel observations, not stable
-  volume identities. Mount aliases, namespaces, reboot, reformat and clone
-  behavior must be tested separately.
+  volume identities. Visible alias, mounted clone, reformat and remount
+  behavior are covered on disposable images; cross-namespace, reboot and
+  durable provenance remain separate questions.
 - A bounded reuse experiment cannot establish historical uniqueness or cover
   all stale/reused objects, lifecycle races and durable volume identity.
   Repeated observation does not rule out changes between syscalls.
 - A live match is not a persisted identity, proof of historical authorization,
   proof of path binding, or a safe recovery decision.
 
-The next experiment should exercise these cases on controlled disposable
-ext4 filesystems without reopening historical handles or requiring elevated
-privileges for the production probe. Only after this work should a specific
+The next experiment should address reboot, repeated reuse and durable
+provenance on controlled disposable ext4 filesystems without reopening
+historical handles or requiring elevated privileges for the production probe. Only after this work should a specific
 filesystem scheme and a trusted evidence producer be considered.
 
 Native references:
