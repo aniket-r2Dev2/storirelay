@@ -273,4 +273,122 @@ mod tests {
             Err(Ext4VolumeError::Changed)
         );
     }
+
+    // These are test-only bytes from freshly generated, disposable images.
+    // No production API exposes or persists the UUID or handle.
+    fn test_fingerprint(observed: &Ext4VolumeObservation<'_>) -> Vec<u8> {
+        let snapshot = observed.sample.object;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&observed.sample.uuid.0);
+        bytes.extend_from_slice(&snapshot.object.inode.to_ne_bytes());
+        bytes.extend_from_slice(&snapshot.handle.handle_type.to_ne_bytes());
+        bytes.extend_from_slice(&snapshot.handle.len.to_ne_bytes());
+        bytes.extend_from_slice(&snapshot.handle.payload[..snapshot.handle.len as usize]);
+        bytes
+    }
+
+    #[test]
+    #[ignore = "requires disposable hosted Linux loopback mounts"]
+    fn controlled_mounted_volume_experiment() {
+        use crate::{LiveComparison, observe_export_handle};
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mode = std::env::var("STORIRELAY_MOUNT_TEST_MODE").unwrap();
+        let source = File::open(std::env::var_os("STORIRELAY_MOUNT_TEST_SOURCE").unwrap()).unwrap();
+        if mode == "before-remount" || mode == "after-remount" {
+            let observed = observe_ext4_volume(&source).unwrap();
+            let bytes = test_fingerprint(&observed);
+            let record = std::env::var_os("STORIRELAY_MOUNT_TEST_RECORD").unwrap();
+            if mode == "before-remount" {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(record)
+                    .unwrap()
+                    .write_all(&bytes)
+                    .unwrap();
+                eprintln!("PASS: captured test-only fingerprint before unmount");
+            } else {
+                let previous = std::fs::read(record).unwrap();
+                assert!(previous == bytes, "remounted fixture fingerprint changed");
+                eprintln!("PASS: UUID and object handle survived an unmount/remount");
+            }
+            return;
+        }
+
+        let peer = File::open(std::env::var_os("STORIRELAY_MOUNT_TEST_PEER").unwrap()).unwrap();
+        if mode == "alias" || mode == "subtree-alias" {
+            let source_handle = observe_export_handle(&source).unwrap();
+            let peer_handle = observe_export_handle(&peer).unwrap();
+            assert!(source_handle.snapshot.object.device == peer_handle.snapshot.object.device);
+            assert!(source_handle.snapshot.object.inode == peer_handle.snapshot.object.inode);
+            assert_eq!(
+                source_handle.compare_current(&peer),
+                Ok(LiveComparison::DifferentMount)
+            );
+            assert_eq!(
+                source_handle.check_ext4_candidate(),
+                Err(Ext4CandidateError::AmbiguousMount)
+            );
+            assert_eq!(
+                peer_handle.check_ext4_candidate(),
+                Err(Ext4CandidateError::AmbiguousMount)
+            );
+            for file in [&source, &peer] {
+                assert_eq!(
+                    observe_ext4_volume(file).unwrap_err(),
+                    Ext4VolumeError::Candidate(Ext4CandidateError::AmbiguousMount)
+                );
+            }
+            eprintln!("PASS: visible {mode} rejected from both descriptors");
+            return;
+        }
+
+        let observed = observe_ext4_volume(&source).unwrap();
+        let other = observe_ext4_volume(&peer).unwrap();
+        assert!(
+            observed.sample.object.object.device != other.sample.object.object.device,
+            "disposable images must have distinct block devices"
+        );
+        assert_ne!(
+            observed.sample.object.handle.mount_id,
+            other.sample.object.handle.mount_id
+        );
+        assert_eq!(
+            observed.compare_current(&source),
+            Ok(LiveVolumeComparison::MatchingLiveMountAndUuid)
+        );
+        match mode.as_str() {
+            "byte-clone" => {
+                assert!(
+                    test_fingerprint(&observed) == test_fingerprint(&other),
+                    "byte clone should preserve UUID, inode and opaque handle"
+                );
+                assert_eq!(
+                    observed.compare_current(&peer),
+                    Ok(LiveVolumeComparison::SameUuidDifferentLiveMount)
+                );
+                eprintln!(
+                    "PASS: mounted byte clone duplicates UUID and object handle but is not a match"
+                );
+            }
+            "same-uuid-reformat" => {
+                assert_eq!(
+                    observed.compare_current(&peer),
+                    Ok(LiveVolumeComparison::SameUuidDifferentLiveMount)
+                );
+                eprintln!("PASS: mounted reformatted image with reused UUID is not a match");
+            }
+            "different-uuid" => {
+                assert_eq!(
+                    observed.compare_current(&peer),
+                    Ok(LiveVolumeComparison::DifferentUuid)
+                );
+                eprintln!("PASS: independently reformatted mounted image has a different UUID");
+            }
+            _ => panic!("unknown controlled mount test mode"),
+        }
+    }
 }

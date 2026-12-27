@@ -32,3 +32,6 @@ jobs:
       - name: Validate clone and reformat UUID ambiguity on disposable images
         if: matrix.os == 'ubuntu-latest'
         run: bash scripts/test-ext4-volume-images.sh
+      - name: Validate controlled mounted ext4 clone, aliases and remount
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/test-ext4-mounted-volumes.sh
